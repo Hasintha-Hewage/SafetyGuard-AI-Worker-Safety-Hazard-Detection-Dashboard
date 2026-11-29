@@ -29,6 +29,8 @@ AntiGravity/
 ├── dashboard.py                       # Main entry point (initializes state, theme, sidebar, and page routing)
 ├── Dashboard1.py                      # Original legacy monolithic reference script (preserved for reference)
 ├── README.md                          # Developer & AI Agent architecture and maintenance guide
+├── models/
+│   └── best.pt                        # YOLOv8 PPE detection weights
 └── app/
     ├── config/                        # LAYER 1: Configuration, Extensible Registries & Session State
     │   ├── defaults.py                # PPE_REGISTRY, THEME_PRESETS, DEFAULT_THRESHOLDS, model/video paths

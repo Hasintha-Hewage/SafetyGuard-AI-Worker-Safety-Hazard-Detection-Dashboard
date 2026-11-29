@@ -7,12 +7,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-# Model & Video Defaults
-DEFAULT_MODEL_PATH = (
-    "E://Desktop 7-18-2026//Downloads//PPE//Model//Colab Model//"
-    "sh17_ppe_detection//yolov8s_sh17//weights//best.pt"
-)
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+# Model & Video Defaults
+DEFAULT_MODEL_PATH = str(PROJECT_ROOT / "models" / "best.pt")
 DEFAULT_SAMPLE_VIDEOS = [
     str(PROJECT_ROOT / "Samples" / "Construction.mp4"),
     str(PROJECT_ROOT / "Construction.mp4"),
