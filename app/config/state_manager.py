@@ -14,13 +14,29 @@ from app.data_layer.audit_store import (
     resolve_audit_dir,
 )
 from app.config.defaults import (
+    CAMERA_SOURCE_TYPES,
+    DEFAULT_ALERT_COOLDOWN_SECONDS,
+    DEFAULT_CAMERAS,
     DEFAULT_CONFIDENCE,
+    DEFAULT_DEVICE_PREFERENCE,
+    DEFAULT_DISPLAY_MAX_WIDTH,
+    DEFAULT_FILTER_UNASSOCIATED_BOXES,
+    DEFAULT_INFERENCE_STRIDE,
+    DEFAULT_MIN_PERSON_HEIGHT_PX,
     DEFAULT_MODEL_PATH,
     DEFAULT_THEME_NAME,
     DEFAULT_THRESHOLDS,
+    DEFAULT_USE_FP16,
+    DEFAULT_VIOLATION_CONFIRM_FRAMES,
+    DEVICE_PREFERENCES,
+    DISPLAY_WIDTH_OPTIONS,
+    INFERENCE_IMAGE_SIZE,
+    INFERENCE_IMAGE_SIZES,
+    MAX_CAMERAS,
     PPE_REGISTRY,
     THEME_PRESETS,
 )
+from app.config.hardware import HardwareProfile, detect_hardware
 
 MAX_AUDIT_LOGS = 5000  # cap on the in-session audit history
 
@@ -75,11 +91,40 @@ class StateManager:
             st.session_state.setdefault("audit_save_enabled", True)
             st.session_state.setdefault("audit_backend", DEFAULT_AUDIT_BACKEND)
             st.session_state.setdefault("audit_dir", DEFAULT_AUDIT_DIR)
+            if "device_preference" not in st.session_state:
+                hw = detect_hardware(DEFAULT_DEVICE_PREFERENCE, DEFAULT_USE_FP16)
+                st.session_state["device_preference"] = DEFAULT_DEVICE_PREFERENCE
+                st.session_state["use_fp16"] = DEFAULT_USE_FP16
+                st.session_state["inference_imgsz"] = hw.recommended_imgsz
+                st.session_state["inference_stride"] = hw.recommended_stride
+                st.session_state["display_max_width"] = hw.recommended_display_width
+            st.session_state.setdefault("view_mode", "Single Camera")
+            st.session_state.setdefault("cameras", [dict(c) for c in DEFAULT_CAMERAS])
+            st.session_state.setdefault("multi_loop_videos", True)
+            st.session_state.setdefault("violation_confirm_frames", DEFAULT_VIOLATION_CONFIRM_FRAMES)
+            st.session_state.setdefault("min_person_height_px", DEFAULT_MIN_PERSON_HEIGHT_PX)
+            st.session_state.setdefault("filter_unassociated_boxes", DEFAULT_FILTER_UNASSOCIATED_BOXES)
+            st.session_state.setdefault("alert_cooldown_seconds", DEFAULT_ALERT_COOLDOWN_SECONDS)
             return
 
+        hw = detect_hardware(DEFAULT_DEVICE_PREFERENCE, DEFAULT_USE_FP16)
         st.session_state["current_page"] = "Home"
         st.session_state["model_path"] = DEFAULT_MODEL_PATH
         st.session_state["confidence_threshold"] = DEFAULT_CONFIDENCE
+        st.session_state["view_mode"] = "Single Camera"
+        st.session_state["cameras"] = [dict(c) for c in DEFAULT_CAMERAS]
+        st.session_state["multi_loop_videos"] = True
+        st.session_state["violation_confirm_frames"] = DEFAULT_VIOLATION_CONFIRM_FRAMES
+        st.session_state["min_person_height_px"] = DEFAULT_MIN_PERSON_HEIGHT_PX
+        st.session_state["filter_unassociated_boxes"] = DEFAULT_FILTER_UNASSOCIATED_BOXES
+        st.session_state["alert_cooldown_seconds"] = DEFAULT_ALERT_COOLDOWN_SECONDS
+
+        # Hardware-aware performance defaults (GPU -> 640/stride 1; CPU -> 512 or 416/stride 2)
+        st.session_state["device_preference"] = DEFAULT_DEVICE_PREFERENCE
+        st.session_state["use_fp16"] = DEFAULT_USE_FP16
+        st.session_state["inference_imgsz"] = hw.recommended_imgsz
+        st.session_state["inference_stride"] = hw.recommended_stride
+        st.session_state["display_max_width"] = hw.recommended_display_width
 
         # Initialize PPE weights & enabled flags from PPE_REGISTRY
         st.session_state["ppe_weights"] = {
@@ -110,7 +155,13 @@ class StateManager:
     @staticmethod
     def reset_to_defaults() -> None:
         """Reset all configurable settings back to defaults."""
+        hw = detect_hardware(DEFAULT_DEVICE_PREFERENCE, DEFAULT_USE_FP16)
         st.session_state["confidence_threshold"] = DEFAULT_CONFIDENCE
+        st.session_state["device_preference"] = DEFAULT_DEVICE_PREFERENCE
+        st.session_state["use_fp16"] = DEFAULT_USE_FP16
+        st.session_state["inference_imgsz"] = hw.recommended_imgsz
+        st.session_state["inference_stride"] = hw.recommended_stride
+        st.session_state["display_max_width"] = hw.recommended_display_width
         st.session_state["ppe_weights"] = {
             key: rule.default_weight for key, rule in PPE_REGISTRY.items()
         }
@@ -124,10 +175,17 @@ class StateManager:
         st.session_state["audit_save_enabled"] = True
         st.session_state["audit_backend"] = DEFAULT_AUDIT_BACKEND
         st.session_state["audit_dir"] = DEFAULT_AUDIT_DIR
+        st.session_state["view_mode"] = "Single Camera"
+        st.session_state["cameras"] = [dict(c) for c in DEFAULT_CAMERAS]
+        st.session_state["multi_loop_videos"] = True
+        st.session_state["violation_confirm_frames"] = DEFAULT_VIOLATION_CONFIRM_FRAMES
+        st.session_state["min_person_height_px"] = DEFAULT_MIN_PERSON_HEIGHT_PX
+        st.session_state["filter_unassociated_boxes"] = DEFAULT_FILTER_UNASSOCIATED_BOXES
+        st.session_state["alert_cooldown_seconds"] = DEFAULT_ALERT_COOLDOWN_SECONDS
 
         keys_to_remove = [
             k for k in st.session_state.keys()
-            if k.startswith(("slider_", "num_", "toggle_", "sel_", "txt_", "home_slider_"))
+            if k.startswith(("slider_", "num_", "toggle_", "sel_", "txt_", "home_slider_", "perf_", "cam_", "logic_"))
         ]
         for k in keys_to_remove:
             del st.session_state[k]
@@ -261,3 +319,134 @@ class StateManager:
                 StateManager.current_audit_store().clear()
             except Exception as exc:
                 st.session_state["audit_save_error"] = str(exc)
+
+    # ---------------------------------------------------------
+    # HARDWARE & PERFORMANCE SETTINGS
+    # ---------------------------------------------------------
+    @staticmethod
+    def get_device_preference() -> str:
+        pref = st.session_state.get("device_preference", DEFAULT_DEVICE_PREFERENCE)
+        return pref if pref in DEVICE_PREFERENCES else DEFAULT_DEVICE_PREFERENCE
+
+    @staticmethod
+    def set_device_preference(preference: str) -> None:
+        if preference in DEVICE_PREFERENCES:
+            st.session_state["device_preference"] = preference
+
+    @staticmethod
+    def get_use_fp16() -> bool:
+        return bool(st.session_state.get("use_fp16", DEFAULT_USE_FP16))
+
+    @staticmethod
+    def set_use_fp16(enabled: bool) -> None:
+        st.session_state["use_fp16"] = bool(enabled)
+
+    @staticmethod
+    def get_inference_imgsz() -> int:
+        val = int(st.session_state.get("inference_imgsz", INFERENCE_IMAGE_SIZE))
+        return val if val in INFERENCE_IMAGE_SIZES else INFERENCE_IMAGE_SIZE
+
+    @staticmethod
+    def set_inference_imgsz(imgsz: int) -> None:
+        if int(imgsz) in INFERENCE_IMAGE_SIZES:
+            st.session_state["inference_imgsz"] = int(imgsz)
+
+    @staticmethod
+    def get_inference_stride() -> int:
+        return max(1, min(5, int(st.session_state.get("inference_stride", DEFAULT_INFERENCE_STRIDE))))
+
+    @staticmethod
+    def set_inference_stride(stride: int) -> None:
+        st.session_state["inference_stride"] = max(1, min(5, int(stride)))
+
+    @staticmethod
+    def get_display_max_width() -> int:
+        val = int(st.session_state.get("display_max_width", DEFAULT_DISPLAY_MAX_WIDTH))
+        return val if val in DISPLAY_WIDTH_OPTIONS else DEFAULT_DISPLAY_MAX_WIDTH
+
+    @staticmethod
+    def set_display_max_width(width: int) -> None:
+        if int(width) in DISPLAY_WIDTH_OPTIONS:
+            st.session_state["display_max_width"] = int(width)
+
+    @staticmethod
+    def get_hardware_profile() -> HardwareProfile:
+        return detect_hardware(
+            preference=StateManager.get_device_preference(),
+            use_fp16=StateManager.get_use_fp16(),
+        )
+
+    # ---------------------------------------------------------
+    # MULTI-CAMERA CCTV FLEET SETTINGS
+    # ---------------------------------------------------------
+    @staticmethod
+    def get_view_mode() -> str:
+        mode = st.session_state.get("view_mode", "Single Camera")
+        return mode if mode in ("Single Camera", "Multi-Camera Grid") else "Single Camera"
+
+    @staticmethod
+    def set_view_mode(mode: str) -> None:
+        if mode in ("Single Camera", "Multi-Camera Grid"):
+            st.session_state["view_mode"] = mode
+
+    @staticmethod
+    def get_cameras() -> List[Dict[str, Any]]:
+        cams = st.session_state.get("cameras")
+        if not isinstance(cams, list) or not cams:
+            cams = [dict(c) for c in DEFAULT_CAMERAS]
+            st.session_state["cameras"] = cams
+        return cams[:MAX_CAMERAS]
+
+    @staticmethod
+    def update_camera(cam_id: str, **updates: Any) -> None:
+        cams = StateManager.get_cameras()
+        for cam in cams:
+            if cam.get("id") == cam_id:
+                for k, v in updates.items():
+                    if k == "source_type" and v not in CAMERA_SOURCE_TYPES:
+                        continue
+                    cam[k] = v
+                break
+
+    @staticmethod
+    def get_multi_loop_videos() -> bool:
+        return bool(st.session_state.get("multi_loop_videos", True))
+
+    @staticmethod
+    def set_multi_loop_videos(enabled: bool) -> None:
+        st.session_state["multi_loop_videos"] = bool(enabled)
+
+    # ---------------------------------------------------------
+    # DETECTION LOGIC & FALSE-POSITIVE SUPPRESSION SETTINGS
+    # ---------------------------------------------------------
+    @staticmethod
+    def get_violation_confirm_frames() -> int:
+        return max(1, min(10, int(st.session_state.get("violation_confirm_frames", DEFAULT_VIOLATION_CONFIRM_FRAMES))))
+
+    @staticmethod
+    def set_violation_confirm_frames(frames: int) -> None:
+        st.session_state["violation_confirm_frames"] = max(1, min(10, int(frames)))
+
+    @staticmethod
+    def get_min_person_height_px() -> int:
+        return max(0, min(200, int(st.session_state.get("min_person_height_px", DEFAULT_MIN_PERSON_HEIGHT_PX))))
+
+    @staticmethod
+    def set_min_person_height_px(height_px: int) -> None:
+        st.session_state["min_person_height_px"] = max(0, min(200, int(height_px)))
+
+    @staticmethod
+    def get_filter_unassociated_boxes() -> bool:
+        return bool(st.session_state.get("filter_unassociated_boxes", DEFAULT_FILTER_UNASSOCIATED_BOXES))
+
+    @staticmethod
+    def set_filter_unassociated_boxes(enabled: bool) -> None:
+        st.session_state["filter_unassociated_boxes"] = bool(enabled)
+
+    @staticmethod
+    def get_alert_cooldown_seconds() -> float:
+        return max(0.0, min(60.0, round(float(st.session_state.get("alert_cooldown_seconds", DEFAULT_ALERT_COOLDOWN_SECONDS)), 1)))
+
+    @staticmethod
+    def set_alert_cooldown_seconds(seconds: float) -> None:
+        st.session_state["alert_cooldown_seconds"] = max(0.0, min(60.0, round(float(seconds), 1)))

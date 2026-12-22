@@ -63,31 +63,63 @@ def apply_custom_theme() -> None:
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap" rel="stylesheet">
 
     <style>
-        /* Prevent Streamlit's default header toolbar from overlapping the custom Top Header Bar */
+        /* Keep Streamlit's header transparent so it never blocks content, while preserving the Sidebar Expand toggle */
         header[data-testid="stHeader"] {{
             background: transparent !important;
-            height: 0px !important;
-            min-height: 0px !important;
-            padding: 0 !important;
             pointer-events: none !important;
+            overflow: visible !important;
         }}
-        [data-testid="stToolbar"],
+        [data-testid="stToolbarActions"],
+        [data-testid="stMainMenu"],
         [data-testid="stDecoration"] {{
             display: none !important;
             visibility: hidden !important;
         }}
+        [data-testid="stToolbar"] {{
+            background: transparent !important;
+            pointer-events: none !important;
+        }}
+        /* Reopen Sidebar Toggle Button (visible when sidebar is collapsed) */
+        [data-testid="stExpandSidebarButton"],
         [data-testid="stSidebarCollapsedControl"] {{
             pointer-events: auto !important;
-            top: 0.75rem !important;
-            left: 0.75rem !important;
-            z-index: 9999 !important;
+            position: fixed !important;
+            top: 0.85rem !important;
+            left: 0.85rem !important;
+            z-index: 99999 !important;
+            background-color: {sec_bg} !important;
+            border: 1px solid {card_border} !important;
+            border-radius: 10px !important;
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22) !important;
+            color: {text} !important;
+            display: inline-flex !important;
+            align-items: center !important;
+            justify-content: center !important;
+            transition: border-color 0.15s ease, background-color 0.15s ease !important;
+        }}
+        [data-testid="stExpandSidebarButton"]:hover,
+        [data-testid="stSidebarCollapsedControl"]:hover {{
+            border-color: {primary} !important;
+            background-color: {btn_hover_bg} !important;
+        }}
+        [data-testid="stExpandSidebarButton"] *,
+        [data-testid="stSidebarCollapsedControl"] * {{
+            color: {text} !important;
+            fill: {text} !important;
+        }}
+        /* Responsive Main Canvas: fills 100% width smoothly when sidebar collapses */
+        [data-testid="stMain"] {{
+            flex: 1 1 auto !important;
+            width: 100% !important;
+            min-width: 0 !important;
         }}
         .block-container {{
             padding-top: 1.5rem !important;
             padding-bottom: 2.5rem !important;
-            padding-left: 2rem !important;
+            padding-left: 3.25rem !important;
             padding-right: 2rem !important;
-            max-width: 1600px !important;
+            max-width: 100% !important;
+            width: 100% !important;
         }}
 
         /* Global Fonts & Colors */
@@ -125,13 +157,34 @@ def apply_custom_theme() -> None:
         }}
 
         /* =========================================================
-           LEFT SIDEBAR NAVIGATION (Stitch 260px Layout)
+           LEFT SIDEBAR NAVIGATION (Responsive Collapsible 265px Layout)
            ========================================================= */
         [data-testid="stSidebar"] {{
             background-color: {sidebar_bg} !important;
             border-right: 1px solid {sb_border} !important;
+            transition: width 0.2s ease, min-width 0.2s ease, max-width 0.2s ease !important;
+        }}
+        [data-testid="stSidebar"][aria-expanded="true"] {{
             min-width: 265px !important;
             max-width: 265px !important;
+            width: 265px !important;
+        }}
+        [data-testid="stSidebar"][aria-expanded="false"] {{
+            min-width: 0px !important;
+            max-width: 0px !important;
+            width: 0px !important;
+            border-right: none !important;
+            overflow: hidden !important;
+        }}
+        [data-testid="stSidebarCollapseButton"] button,
+        [data-testid="stSidebarCollapseButton"] button * {{
+            color: {sb_muted} !important;
+            fill: {sb_muted} !important;
+        }}
+        [data-testid="stSidebarCollapseButton"] button:hover,
+        [data-testid="stSidebarCollapseButton"] button:hover * {{
+            color: {sb_text} !important;
+            fill: {sb_text} !important;
         }}
         [data-testid="stSidebar"] [data-testid="stSidebarUserContent"] {{
             padding-top: 0.5rem !important;
@@ -382,12 +435,12 @@ def apply_custom_theme() -> None:
             font-size: 20px;
         }}
         .stitch-header-title {{
-            font-family: 'Plus Jakarta Sans', sans-serif;
-            font-size: 15px;
-            font-weight: 700;
+            font-family: 'Plus Jakarta Sans', sans-serif !important;
+            font-size: 16px !important;
+            font-weight: 700 !important;
             color: {text} !important;
-            line-height: 1.25;
-            margin: 0;
+            line-height: 1.25 !important;
+            margin: 0 !important;
         }}
         .stitch-header-sub {{
             font-size: 11px;

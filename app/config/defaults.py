@@ -19,8 +19,58 @@ DEFAULT_SAMPLE_VIDEOS = [
 ]
 DEFAULT_CONFIDENCE = 0.40
 
-# YOLO inference resolution (smaller = faster; 640 is the YOLOv8 training default)
+# Multi-Camera CCTV defaults
+MAX_CAMERAS = 4
+CAMERA_SOURCE_TYPES = [
+    "Upload Video",
+    "Local File Path",
+    "RTSP / Network URL",
+    "Local Webcam",
+]
+DEFAULT_CAMERAS: List[Dict[str, object]] = [
+    {
+        "id": "CAM-01",
+        "zone": "Bay South Gate",
+        "source_type": "Upload Video",
+        "source_value": "",
+        "webcam_index": 0,
+        "enabled": True,
+    },
+    {
+        "id": "CAM-02",
+        "zone": "Scaffolding Zone 2",
+        "source_type": "Upload Video",
+        "source_value": "",
+        "webcam_index": 1,
+        "enabled": True,
+    },
+    {
+        "id": "CAM-03",
+        "zone": "Rebar Assembly Area",
+        "source_type": "RTSP / Network URL",
+        "source_value": "",
+        "webcam_index": 2,
+        "enabled": False,
+    },
+    {
+        "id": "CAM-04",
+        "zone": "Perimeter Crane Base",
+        "source_type": "RTSP / Network URL",
+        "source_value": "",
+        "webcam_index": 3,
+        "enabled": False,
+    },
+]
+
+# YOLO inference & runtime performance defaults
 INFERENCE_IMAGE_SIZE = 640
+INFERENCE_IMAGE_SIZES = [416, 512, 640]
+DEVICE_PREFERENCES = ["Auto", "GPU (CUDA)", "CPU"]
+DEFAULT_DEVICE_PREFERENCE = "Auto"
+DEFAULT_USE_FP16 = True
+DEFAULT_INFERENCE_STRIDE = 1
+DISPLAY_WIDTH_OPTIONS = [720, 960, 1280, 0]  # 0 = Original resolution
+DEFAULT_DISPLAY_MAX_WIDTH = 960
 # Refresh the heavier HTML widgets (KPI cards, footer, header) every N frames
 UI_REFRESH_EVERY_N_FRAMES = 5
 
@@ -100,6 +150,12 @@ DEFAULT_THRESHOLDS: Dict[str, float] = {
     "MEDIUM": 0.30,
     "LOW": 0.10,
 }
+
+# False-positive suppression & temporal smoothing defaults (Decision / Detection Layers)
+DEFAULT_VIOLATION_CONFIRM_FRAMES = 3
+DEFAULT_MIN_PERSON_HEIGHT_PX = 40
+DEFAULT_FILTER_UNASSOCIATED_BOXES = True
+DEFAULT_ALERT_COOLDOWN_SECONDS = 5.0
 
 # Semantic alert colors (error = red, warning = amber, safe = green)
 ALERT_STYLES: Dict[str, Dict[str, str]] = {

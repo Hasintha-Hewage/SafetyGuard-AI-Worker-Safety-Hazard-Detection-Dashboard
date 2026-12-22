@@ -23,3 +23,6 @@ Thumbs.db
 
 # Persisted audit logs
 data/
+
+# Local-only monthly progress reports
+progress/

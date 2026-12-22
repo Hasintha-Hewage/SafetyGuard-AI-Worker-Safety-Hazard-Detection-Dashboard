@@ -89,7 +89,7 @@ def render_navigation() -> str:
                     <span class="material-symbols-rounded">analytics</span>
                 </div>
                 <div>
-                    <h1 class="stitch-header-title">AI-Based Worker Safety Monitoring Dashboard</h1>
+                    <div class="stitch-header-title">AI-Based Worker Safety Monitoring Dashboard</div>
                     <p class="stitch-header-sub">MSc Research Project (GS/COMP/377) — Integrated Computer Vision &amp; Hazard Detection System</p>
                 </div>
             </div>

@@ -4,17 +4,23 @@ Associates detected PPE items with each detected worker and computes weighted ri
 compliance percentages, and class counts using dynamic weights, enabled PPE classes, and alert thresholds.
 """
 
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Dict, List, Optional, Tuple
 from app.config.defaults import ALERT_STYLES, DEFAULT_THRESHOLDS, PPE_REGISTRY, hex_to_bgr
 
 
 def is_inside_person(person_box: List[float], item_box: List[float]) -> bool:
-    """Check if the center of a detected PPE/body item lies within a person's bounding box."""
+    """
+    Check if the center of a detected PPE/body item lies within a person's bounding box,
+    allowing an 8% upward tolerance above `py1` so hardhats sitting at the top edge of
+    a worker's box are properly credited.
+    """
     px1, py1, px2, py2 = person_box
+    top_pad = max(0.0, (py2 - py1) * 0.08)
     ix1, iy1, ix2, iy2 = item_box
     center_x = (ix1 + ix2) / 2
     center_y = (iy1 + iy2) / 2
-    return (px1 <= center_x <= px2) and (py1 <= center_y <= py2)
+    return (px1 <= center_x <= px2) and ((py1 - top_pad) <= center_y <= py2)
 
 
 def _best_person_index(persons: List[Dict[str, Any]], item_box: List[float]) -> Optional[int]:
@@ -101,6 +107,7 @@ def evaluate_frame_safety(
 
         worker_score = 0.0
         violations: List[str] = []
+        violation_penalties: Dict[str, float] = {}
 
         # Evaluate each registered PPE rule dynamically
         for key, rule in PPE_REGISTRY.items():
@@ -119,15 +126,19 @@ def evaluate_frame_safety(
                         and rule.exposed_body_class_id in detected_classes
                     ):
                         conf = detected_classes[rule.exposed_body_class_id]
-                        worker_score += conf * weight
+                        penalty = conf * weight
+                        worker_score += penalty
                         violations.append(rule.violation_label)
+                        violation_penalties[rule.violation_label] = penalty
                 else:
                     if rule.exposed_body_class_id is not None:
                         conf = detected_classes.get(rule.exposed_body_class_id, p_conf)
                     else:
                         conf = p_conf
-                    worker_score += conf * weight
+                    penalty = conf * weight
+                    worker_score += penalty
                     violations.append(rule.violation_label)
+                    violation_penalties[rule.violation_label] = penalty
 
         worker_score = round(worker_score, 3)
         frame_max_score = max(frame_max_score, worker_score)
@@ -144,6 +155,7 @@ def evaluate_frame_safety(
                 "worker_id": person.get("track_id") or idx + 1,
                 "conf": round(p_conf, 2),
                 "violations": violations,
+                "violation_penalties": violation_penalties,
                 "severity_score": worker_score,
             }
         )
@@ -178,3 +190,219 @@ def evaluate_frame_safety(
         "violations_summary": list(set(total_violations)),
         "worker_reports": worker_reports,
     }
+
+
+def aggregate_multi_camera_decisions(
+    decisions_by_cam: Dict[str, Dict[str, Any]],
+    thresholds: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
+    """
+    Aggregate per-camera Decision Layer outputs into a single site-wide safety
+    summary across all active CCTV cameras.
+    """
+    active_thresholds = thresholds if thresholds is not None else DEFAULT_THRESHOLDS
+    high = active_thresholds.get("HIGH", DEFAULT_THRESHOLDS["HIGH"])
+    medium = min(active_thresholds.get("MEDIUM", DEFAULT_THRESHOLDS["MEDIUM"]), high)
+    low = min(active_thresholds.get("LOW", DEFAULT_THRESHOLDS["LOW"]), medium)
+
+    total_workers = 0
+    compliant_count = 0
+    violating_count = 0
+    ppe_counts: Dict[str, int] = {key: 0 for key in PPE_REGISTRY}
+    max_score = 0.0
+    highest_risk_cam: Optional[str] = None
+    violations_set = set()
+
+    for cam_id, dec in decisions_by_cam.items():
+        total_workers += int(dec.get("worker_count", 0))
+        compliant_count += int(dec.get("compliant_count", 0))
+        violating_count += int(dec.get("violating_count", 0))
+        for key in PPE_REGISTRY:
+            ppe_counts[key] += int(dec.get("ppe_counts", {}).get(key, 0))
+        score = float(dec.get("max_severity_score", 0.0))
+        if score > max_score or (highest_risk_cam is None and score >= max_score):
+            max_score = score
+            highest_risk_cam = cam_id
+        violations_set.update(dec.get("violations_summary", []))
+
+    if max_score >= high:
+        level = "HIGH"
+    elif max_score >= medium:
+        level = "MEDIUM"
+    elif max_score >= low:
+        level = "LOW"
+    else:
+        level = "SAFE"
+
+    compliance_pct = (
+        round((compliant_count / total_workers) * 100.0, 1)
+        if total_workers > 0
+        else 100.0
+    )
+
+    return {
+        "active_camera_count": len(decisions_by_cam),
+        "worker_count": total_workers,
+        "compliant_count": compliant_count,
+        "violating_count": violating_count,
+        "compliance_pct": compliance_pct,
+        "ppe_counts": ppe_counts,
+        "max_severity_score": round(max_score, 3),
+        "highest_risk_camera": highest_risk_cam,
+        "alert_level": ALERT_STYLES[level]["label"],
+        "alert_color": hex_to_bgr(ALERT_STYLES[level]["hex"]),
+        "violations_summary": sorted(violations_set),
+    }
+
+
+class TemporalSafetyFilter:
+    """
+    Suppresses single-frame PPE false alarms by requiring each missing-PPE
+    violation on a tracked worker to persist for `confirm_frames` consecutive
+    inference frames before contributing to severity scores and alerts.
+    """
+
+    def __init__(self, confirm_frames: int = 3, stale_after: int = 30) -> None:
+        self.confirm_frames = max(1, int(confirm_frames))
+        self.stale_after = max(5, int(stale_after))
+        self._frame_num = 0
+        # worker_id -> {violation_label: consecutive_frame_count}
+        self._streaks: Dict[Any, Dict[str, int]] = {}
+        self._last_seen: Dict[Any, int] = {}
+
+    def apply(
+        self,
+        decision: Dict[str, Any],
+        thresholds: Optional[Dict[str, float]] = None,
+    ) -> Dict[str, Any]:
+        """Return a temporally confirmed decision dict (pass-through when confirm_frames <= 1)."""
+        if self.confirm_frames <= 1:
+            return decision
+
+        self._frame_num += 1
+        active_thresholds = thresholds if thresholds is not None else DEFAULT_THRESHOLDS
+        high = active_thresholds.get("HIGH", DEFAULT_THRESHOLDS["HIGH"])
+        medium = min(active_thresholds.get("MEDIUM", DEFAULT_THRESHOLDS["MEDIUM"]), high)
+        low = min(active_thresholds.get("LOW", DEFAULT_THRESHOLDS["LOW"]), medium)
+
+        confirmed_reports: List[Dict[str, Any]] = []
+        total_violations: List[str] = []
+        compliant_count = 0
+        violating_count = 0
+        frame_max_score = 0.0
+
+        seen_now = set()
+        for rep in decision.get("worker_reports", []):
+            wid = rep["worker_id"]
+            seen_now.add(wid)
+            self._last_seen[wid] = self._frame_num
+
+            raw_viols = set(rep.get("violations", []))
+            penalties = rep.get("violation_penalties", {})
+            worker_streaks = self._streaks.setdefault(wid, {})
+
+            # Reset streaks for any PPE items now detected; increment for currently missing items
+            for v_label in list(worker_streaks.keys()):
+                if v_label not in raw_viols:
+                    del worker_streaks[v_label]
+            for v_label in raw_viols:
+                worker_streaks[v_label] = worker_streaks.get(v_label, 0) + 1
+
+            confirmed_viols = [
+                v_label for v_label in rep.get("violations", [])
+                if worker_streaks.get(v_label, 0) >= self.confirm_frames
+            ]
+
+            if confirmed_viols:
+                if penalties:
+                    score = sum(penalties.get(v, 0.0) for v in confirmed_viols)
+                else:
+                    # Fallback if penalties dict wasn't populated
+                    ratio = len(confirmed_viols) / max(len(raw_viols), 1)
+                    score = float(rep.get("severity_score", 0.0)) * ratio
+                score = round(score, 3)
+                violating_count += 1
+            else:
+                score = 0.0
+                compliant_count += 1
+
+            frame_max_score = max(frame_max_score, score)
+            total_violations.extend(confirmed_viols)
+            confirmed_reports.append(
+                {
+                    "worker_id": wid,
+                    "conf": rep.get("conf", 0.0),
+                    "violations": confirmed_viols,
+                    "violation_penalties": penalties,
+                    "severity_score": score,
+                }
+            )
+
+        # Clean up stale worker tracks so memory never grows on long streams
+        for wid in list(self._last_seen.keys()):
+            if wid not in seen_now and (self._frame_num - self._last_seen[wid]) > self.stale_after:
+                self._last_seen.pop(wid, None)
+                self._streaks.pop(wid, None)
+
+        if frame_max_score >= high:
+            level = "HIGH"
+        elif frame_max_score >= medium:
+            level = "MEDIUM"
+        elif frame_max_score >= low:
+            level = "LOW"
+        else:
+            level = "SAFE"
+
+        total_workers = len(confirmed_reports)
+        compliance_pct = (
+            round((compliant_count / total_workers) * 100.0, 1)
+            if total_workers > 0
+            else 100.0
+        )
+
+        out = dict(decision)
+        out.update(
+            {
+                "worker_count": total_workers,
+                "compliant_count": compliant_count,
+                "violating_count": violating_count,
+                "compliance_pct": compliance_pct,
+                "max_severity_score": frame_max_score,
+                "alert_level": ALERT_STYLES[level]["label"],
+                "alert_color": hex_to_bgr(ALERT_STYLES[level]["hex"]),
+                "violations_summary": list(set(total_violations)),
+                "worker_reports": confirmed_reports,
+            }
+        )
+        return out
+
+
+class IncidentDeduplicator:
+    """
+    Prevents Audit Log spam by enforcing a per-(camera, worker) cooldown while
+    still immediately logging whenever a worker's violation status changes.
+    """
+
+    def __init__(self, cooldown_seconds: float = 5.0) -> None:
+        self.cooldown_seconds = max(0.0, float(cooldown_seconds))
+        # (camera_id, worker_id) -> (last_status_str, last_monotonic_time)
+        self._history: Dict[Tuple[str, Any], Tuple[str, float]] = {}
+
+    def should_log(
+        self,
+        camera_id: str,
+        worker_id: Any,
+        status: str,
+        now: Optional[float] = None,
+    ) -> bool:
+        t_now = time.monotonic() if now is None else float(now)
+        key = (str(camera_id), worker_id)
+        prev = self._history.get(key)
+        if prev is None:
+            self._history[key] = (status, t_now)
+            return True
+        prev_status, prev_t = prev
+        if status != prev_status or (t_now - prev_t) >= self.cooldown_seconds:
+            self._history[key] = (status, t_now)
+            return True
+        return False

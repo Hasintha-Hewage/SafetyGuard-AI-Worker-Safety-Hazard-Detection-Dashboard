@@ -27,9 +27,10 @@ def synced_slider_and_number(
 
     rounded_val = round(float(current_value), 2)
 
-    if slider_key not in st.session_state:
+    # Keep widget keys aligned with external state updates (e.g. Home <-> Settings sync)
+    if slider_key not in st.session_state or round(float(st.session_state[slider_key]), 2) != rounded_val:
         st.session_state[slider_key] = rounded_val
-    if num_key not in st.session_state:
+    if num_key not in st.session_state or round(float(st.session_state[num_key]), 2) != rounded_val:
         st.session_state[num_key] = rounded_val
 
     def _on_slider_change() -> None:

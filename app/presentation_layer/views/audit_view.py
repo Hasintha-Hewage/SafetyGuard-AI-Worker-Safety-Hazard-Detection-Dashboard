@@ -73,15 +73,18 @@ def render_audit_view() -> None:
 
     # Filters
     with st.container(border=True):
-        f1, f2, f3 = st.columns([1, 1, 2])
+        f1, f2, f3, f4 = st.columns([1, 1, 1, 1.6])
         with f1:
             view = st.selectbox(
                 "Show", ["All events", "Violations only", "Compliant only"], key="audit_filter_view"
             )
         with f2:
+            zones = sorted(df["Zone"].dropna().unique().tolist())
+            picked_zones = st.multiselect("Camera / Zone", zones, key="audit_filter_zone")
+        with f3:
             workers = sorted(df["Worker"].dropna().unique().tolist())
             picked = st.multiselect("Worker", workers, key="audit_filter_worker")
-        with f3:
+        with f4:
             query = st.text_input(
                 "Search status / action", placeholder="e.g. No Helmet", key="audit_filter_query"
             )
@@ -91,6 +94,8 @@ def render_audit_view() -> None:
         filtered = filtered[filtered["Violation"]]
     elif view == "Compliant only":
         filtered = filtered[~filtered["Violation"]]
+    if picked_zones:
+        filtered = filtered[filtered["Zone"].isin(picked_zones)]
     if picked:
         filtered = filtered[filtered["Worker"].isin(picked)]
     if query.strip():

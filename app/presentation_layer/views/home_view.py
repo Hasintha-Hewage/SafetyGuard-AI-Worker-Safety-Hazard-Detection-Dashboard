@@ -16,6 +16,7 @@ import time
 from typing import Any, Dict, List, Optional
 import streamlit as st
 from app.config.defaults import (
+    CAMERA_SOURCE_TYPES,
     COMPLIANT_COLOR,
     PPE_REGISTRY,
     UI_REFRESH_EVERY_N_FRAMES,
@@ -23,14 +24,28 @@ from app.config.defaults import (
     alert_style_for,
     hex_to_rgb,
 )
+from app.config.hardware import configure_runtime, release_runtime_memory
 from app.config.state_manager import StateManager
-from app.data_layer.video_stream import open_video_source, release_video_source
-from app.decision_layer.safety_evaluator import evaluate_frame_safety
+from app.data_layer.video_stream import (
+    CameraStreamManager,
+    open_video_source,
+    release_video_source,
+)
+from app.decision_layer.safety_evaluator import (
+    IncidentDeduplicator,
+    TemporalSafetyFilter,
+    aggregate_multi_camera_decisions,
+    evaluate_frame_safety,
+)
 from app.detection_layer.detector import (
+    SimpleCameraTracker,
     annotate_frame,
+    filter_false_positive_detections,
     get_active_yolo_class_ids,
     load_yolo_model,
+    run_batch_inference,
     run_inference,
+    warmup_model,
 )
 
 
@@ -47,15 +62,20 @@ def _html_fragment(markup: str) -> str:
     )
 
 
-def _render_feed_header_html(fps: float = 54.2, res: str = "1920Ã—1080") -> str:
+def _render_feed_header_html(
+    fps: float = 0.0,
+    res: str = "Standby",
+    title: str = "Live CCTV Feed & Inference View",
+    badge_text: str = "REC",
+) -> str:
     """Return HTML for the Live CCTV Feed card header."""
     return _html_fragment(f"""
     <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; padding-bottom:12px; margin-bottom:12px; border-bottom:1px solid rgba(148,163,184,0.22);">
         <div style="display:flex; align-items:center; gap:9px; flex-wrap:wrap;">
             <span class="material-symbols-rounded" style="color:#2563EB; font-size:21px;">videocam</span>
-            <span style="font-family:'Plus Jakarta Sans',sans-serif; font-size:14px; font-weight:700;">Live CCTV Feed &amp; Inference View</span>
+            <span style="font-family:'Plus Jakarta Sans',sans-serif; font-size:14px; font-weight:700;">{title}</span>
             <span style="display:inline-flex; align-items:center; gap:5px; padding:2px 8px; border-radius:9999px; font-family:'JetBrains Mono',monospace; font-size:10px; font-weight:700; background:rgba(37,99,235,0.12); color:#2563EB; border:1px solid rgba(37,99,235,0.30);">
-                <span style="width:6px; height:6px; border-radius:50%; background:#3B82F6; display:inline-block;"></span> REC
+                <span style="width:6px; height:6px; border-radius:50%; background:#3B82F6; display:inline-block;"></span> {badge_text}
             </span>
         </div>
         <div style="display:flex; align-items:center; gap:8px;">
@@ -67,6 +87,73 @@ def _render_feed_header_html(fps: float = 54.2, res: str = "1920Ã—1080") -> s
             </div>
             <span class="material-symbols-rounded" style="font-size:19px; opacity:0.55;">fullscreen</span>
         </div>
+    </div>
+    """)
+
+
+def _render_cam_tile_header_html(
+    cam_id: str,
+    zone: str,
+    status: str = "STANDBY",
+    alert_level: str = "SAFE",
+    worker_count: int = 0,
+    violating_count: int = 0,
+) -> str:
+    """Compact header strip rendered above each tile in the Multi-Camera CCTV grid."""
+    if status == "ONLINE":
+        st_color, st_bg = "#16A34A", "rgba(22,163,74,0.14)"
+    elif status == "OFFLINE":
+        st_color, st_bg = VIOLATION_COLOR, _rgba(VIOLATION_COLOR, 0.14)
+    else:
+        st_color, st_bg = "#64748B", "rgba(148,163,184,0.14)"
+
+    alert_sty = alert_style_for(alert_level)
+    alert_hex = alert_sty["hex"]
+    workers_chip = (
+        f"<span style='font-family:\"JetBrains Mono\",monospace; font-size:10px; opacity:0.8;'>"
+        f"{worker_count}W ({violating_count} HAZ)</span>"
+        if status == "ONLINE"
+        else ""
+    )
+    alert_chip = (
+        f"<span style='padding:1px 6px; border-radius:9999px; font-family:\"JetBrains Mono\",monospace; "
+        f"font-size:9.5px; font-weight:700; background:{_rgba(alert_hex, 0.15)}; color:{alert_hex}; "
+        f"border:1px solid {_rgba(alert_hex, 0.35)};'>{alert_level}</span>"
+        if status == "ONLINE"
+        else ""
+    )
+    return _html_fragment(f"""
+    <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px; padding-bottom:6px; margin-bottom:6px; border-bottom:1px solid rgba(148,163,184,0.20);">
+        <div style="display:flex; align-items:center; gap:6px; min-width:0;">
+            <span style="font-family:'JetBrains Mono',monospace; font-size:10.5px; font-weight:700; color:#2563EB;">{cam_id}</span>
+            <span style="font-size:12px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">{zone}</span>
+        </div>
+        <div style="display:flex; align-items:center; gap:6px;">
+            {workers_chip}
+            {alert_chip}
+            <span style="padding:1px 6px; border-radius:9999px; font-family:'JetBrains Mono',monospace; font-size:9.5px; font-weight:700; background:{st_bg}; color:{st_color};">{status}</span>
+        </div>
+    </div>
+    """)
+
+
+def _render_cam_tile_standby_html(
+    cam_id: str,
+    zone: str,
+    source_type: str,
+    note: str = "Ready — Click Start Monitoring",
+    is_error: bool = False,
+) -> str:
+    """Compact 16:9 standby/offline placeholder card for a Multi-Camera CCTV tile."""
+    accent = VIOLATION_COLOR if is_error else "#38BDF8"
+    icon = "videocam_off" if is_error else "videocam"
+    return _html_fragment(f"""
+    <div style="position:relative; width:100%; height:195px; background:linear-gradient(180deg, #0F172A 0%, #1E293B 100%); border-radius:9px; overflow:hidden; border:1px solid #1E293B; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; padding:12px;">
+        <div class="cctv-scanline" style="position:absolute; inset:0; opacity:0.28; pointer-events:none;"></div>
+        <span class="material-symbols-rounded" style="font-size:30px; color:{accent}; margin-bottom:6px; z-index:2;">{icon}</span>
+        <div style="font-family:'JetBrains Mono',monospace; font-size:11px; font-weight:700; color:#F8FAFC; z-index:2;">{cam_id} • {zone}</div>
+        <div style="font-family:'JetBrains Mono',monospace; font-size:10px; color:#94A3B8; margin-top:3px; z-index:2;">Source: {source_type}</div>
+        <div style="font-family:'JetBrains Mono',monospace; font-size:10px; color:{accent}; margin-top:6px; z-index:2;">{note}</div>
     </div>
     """)
 
@@ -135,7 +222,7 @@ def _render_standby_cctv_hud_html(enabled_ppe: Dict[str, bool]) -> str:
         <!-- Simulated Worker 1: Compliant (Shows all active PPE sub-boxes) -->
         <div style="position:absolute; top:22%; left:14%; width:17%; height:56%; border:2px solid #0EA5E9; background:rgba(14,165,233,0.12); border-radius:3px;">
             <div style="position:absolute; top:-22px; left:-2px; background:#0284C7; color:#FFFFFF; font-family:'JetBrains Mono',monospace; font-size:10px; font-weight:700; padding:2px 6px; border-radius:3px 3px 0 0; white-space:nowrap;">
-                âœ“ ID: #104 COMPLIANT 0.94
+                ✓ ID: #104 COMPLIANT 0.94
             </div>
             {helmet_box}
             {mask_box}
@@ -146,7 +233,7 @@ def _render_standby_cctv_hud_html(enabled_ppe: Dict[str, bool]) -> str:
         <!-- Simulated Worker 2: Hazard No Helmet / Missing Gloves -->
         <div style="position:absolute; top:24%; left:40%; width:18%; height:58%; border:2px solid #2563EB; background:rgba(37,99,235,0.14); box-shadow:0 0 16px rgba(37,99,235,0.30); border-radius:3px;">
             <div style="position:absolute; top:-22px; left:-2px; background:#1D4ED8; color:#FFFFFF; font-family:'JetBrains Mono',monospace; font-size:10px; font-weight:700; padding:2px 6px; border-radius:3px 3px 0 0; white-space:nowrap;">
-                â–² ID: #107 HAZARD: NO HELMET
+                ▲ ID: #107 HAZARD: NO HELMET
             </div>
             <div style="position:absolute; top:5%; left:16%; width:68%; height:18%; border:2px dashed #60A5FA; background:rgba(37,99,235,0.28); border-radius:2px;">
                 <span style="font-family:'JetBrains Mono',monospace; font-size:8px; font-weight:700; color:#FFFFFF; background:#2563EB; padding:1px 3px; position:absolute; bottom:2px; right:2px; border-radius:2px;">NO HELMET (0.88)</span>
@@ -159,7 +246,7 @@ def _render_standby_cctv_hud_html(enabled_ppe: Dict[str, bool]) -> str:
         <!-- Simulated Worker 3: Compliant -->
         <div style="position:absolute; top:26%; left:66%; width:15%; height:54%; border:2px solid #0EA5E9; background:rgba(14,165,233,0.10); border-radius:3px;">
             <div style="position:absolute; top:-22px; left:-2px; background:#0284C7; color:#FFFFFF; font-family:'JetBrains Mono',monospace; font-size:10px; font-weight:700; padding:2px 6px; border-radius:3px 3px 0 0; white-space:nowrap;">
-                âœ“ ID: #112 COMPLIANT 0.91
+                ✓ ID: #112 COMPLIANT 0.91
             </div>
         </div>
 
@@ -173,7 +260,7 @@ def _render_standby_cctv_hud_html(enabled_ppe: Dict[str, bool]) -> str:
         <!-- Bottom Video HUD Bar -->
         <div style="position:absolute; bottom:12px; left:12px; right:12px; z-index:10; display:flex; align-items:center; justify-content:space-between; background:rgba(15,23,42,0.92); padding:7px 14px; border-radius:8px; border:1px solid rgba(148,163,184,0.25); color:#CBD5E1; font-family:'JetBrains Mono',monospace; font-size:11px;">
             <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
-                <span style="color:#38BDF8; font-weight:600;">((â€¢)) YOLOv8s In-Memory Stream</span>
+                <span style="color:#38BDF8; font-weight:600;">((•)) YOLOv8s Standby Preview</span>
                 <span style="opacity:0.4;">|</span>
                 <span>Frame: 14,892</span>
                 <span style="opacity:0.4;">|</span>
@@ -191,6 +278,7 @@ def _render_bbox_footer_html(
     ppe_counts: Optional[Dict[str, int]] = None,
     enabled_ppe: Optional[Dict[str, bool]] = None,
     violation_count: int = 1,
+    engine_label: str = "PyTorch Auto Engine",
 ) -> str:
     """
     Return HTML for the BBox Filter footer below the video viewport.
@@ -224,7 +312,7 @@ def _render_bbox_footer_html(
             </span>
         </div>
         <div style="font-family:'JetBrains Mono',monospace; font-size:11px; opacity:0.55;">
-            Synced with TensorRT FP16 Engine
+            {engine_label}
         </div>
     </div>
     """)
@@ -239,6 +327,7 @@ def _render_kpi_grid_html(
     max_score: float = 0.40,
     high_threshold: float = 0.60,
     latency_ms: float = 18.4,
+    hardware_label: str = "Auto",
 ) -> str:
     """Render the 4-column KPI Grid HTML (red = error, amber = warning, green = safe)."""
     style = alert_style_for(alert_level)
@@ -328,7 +417,7 @@ def _render_kpi_grid_html(
                 </div>
                 <div class="kpi-footer">
                     <span>Hardware Profile:</span>
-                    <span style="font-family:'JetBrains Mono',monospace; font-weight:600;">CUDA TensorRT FP16</span>
+                    <span style="font-family:'JetBrains Mono',monospace; font-weight:600;">{hardware_label}</span>
                 </div>
             </div>
         </div>
@@ -395,6 +484,23 @@ def _render_incident_table_html(logs: List[Dict[str, Any]]) -> str:
 def render_home_view() -> None:
     """Render the Stitch Home Dashboard view."""
     enabled_map = StateManager.get_enabled_classes()
+    hw = StateManager.get_hardware_profile()
+    imgsz = StateManager.get_inference_imgsz()
+    stride = StateManager.get_inference_stride()
+    display_max_width = StateManager.get_display_max_width()
+    use_fp16 = StateManager.get_use_fp16() and hw.supports_fp16
+    engine_footer_label = f"{hw.runtime_label} • {imgsz}px • Stride {stride}×"
+    view_mode = StateManager.get_view_mode()
+    cameras_cfg = StateManager.get_cameras()
+    enabled_cams = [c for c in cameras_cfg if c.get("enabled", True)]
+
+    # Placeholders populated by whichever view mode is active
+    tile_header_placeholders: Dict[str, Any] = {}
+    tile_video_placeholders: Dict[str, Any] = {}
+    multi_uploads: Dict[str, object] = {}
+    uploaded_file = None
+    use_webcam = False
+    single_rtsp_url = ""
 
     # =========================================================
     # TOP 8:4 ASYMMETRIC GRID (Feed Left + Stream Controls Right)
@@ -404,16 +510,59 @@ def render_home_view() -> None:
     with col_feed:
         with st.container(border=True):
             feed_header_placeholder = st.empty()
-            feed_header_placeholder.markdown(
-                _render_feed_header_html(fps=54.2, res="1920Ã—1080"),
-                unsafe_allow_html=True,
-            )
+            if view_mode == "Multi-Camera Grid":
+                feed_header_placeholder.markdown(
+                    _render_feed_header_html(
+                        fps=0.0,
+                        res=f"{len(enabled_cams)} Cam Grid",
+                        title="Multi-Camera CCTV Wall & Batched Inference",
+                        badge_text=f"{len(enabled_cams)} FEEDS",
+                    ),
+                    unsafe_allow_html=True,
+                )
+                if not enabled_cams:
+                    st.warning(
+                        "Enable at least one camera in Stream Controls to start multi-camera monitoring.",
+                        icon=":material/videocam_off:",
+                    )
+                else:
+                    # Responsive 2-column CCTV grid (1x1, 2x1, or 2x2)
+                    num_cols = 1 if len(enabled_cams) == 1 else 2
+                    for row_start in range(0, len(enabled_cams), num_cols):
+                        row_cams = enabled_cams[row_start : row_start + num_cols]
+                        grid_cols = st.columns(num_cols, gap="small")
+                        for gcol, cam in zip(grid_cols, row_cams):
+                            cid = str(cam["id"])
+                            czone = str(cam.get("zone") or cid)
+                            with gcol:
+                                with st.container(border=True):
+                                    hp = st.empty()
+                                    hp.markdown(
+                                        _render_cam_tile_header_html(cid, czone, status="STANDBY"),
+                                        unsafe_allow_html=True,
+                                    )
+                                    vp = st.empty()
+                                    vp.markdown(
+                                        _render_cam_tile_standby_html(
+                                            cid,
+                                            czone,
+                                            str(cam.get("source_type", "Upload Video")),
+                                        ),
+                                        unsafe_allow_html=True,
+                                    )
+                                    tile_header_placeholders[cid] = hp
+                                    tile_video_placeholders[cid] = vp
+            else:
+                feed_header_placeholder.markdown(
+                    _render_feed_header_html(fps=0.0, res="Standby"),
+                    unsafe_allow_html=True,
+                )
 
-            video_placeholder = st.empty()
-            video_placeholder.markdown(
-                _render_standby_cctv_hud_html(enabled_ppe=enabled_map),
-                unsafe_allow_html=True,
-            )
+                video_placeholder = st.empty()
+                video_placeholder.markdown(
+                    _render_standby_cctv_hud_html(enabled_ppe=enabled_map),
+                    unsafe_allow_html=True,
+                )
 
             feed_footer_placeholder = st.empty()
             feed_footer_placeholder.markdown(
@@ -421,6 +570,7 @@ def render_home_view() -> None:
                     ppe_counts=None,
                     enabled_ppe=enabled_map,
                     violation_count=1,
+                    engine_label=engine_footer_label,
                 ),
                 unsafe_allow_html=True,
             )
@@ -429,7 +579,7 @@ def render_home_view() -> None:
         with st.container(border=True):
             # Stream Controls Panel Header
             st.markdown(
-                _html_fragment("""
+                _html_fragment(f"""
                 <div style="display:flex; align-items:center; justify-content:space-between; padding-bottom:12px; margin-bottom:12px; border-bottom:1px solid rgba(148,163,184,0.22);">
                     <div style="display:flex; align-items:center; gap:8px;">
                         <div style="width:28px; height:28px; border-radius:7px; background:rgba(79,70,229,0.12); display:flex; align-items:center; justify-content:center;">
@@ -437,52 +587,177 @@ def render_home_view() -> None:
                         </div>
                         <span style="font-family:'Plus Jakarta Sans',sans-serif; font-size:12px; font-weight:800; text-transform:uppercase; letter-spacing:0.06em;">Stream Controls</span>
                     </div>
-                    <span style="font-family:'JetBrains Mono',monospace; font-size:10px; font-weight:700; padding:3px 8px; border-radius:5px; background:rgba(148,163,184,0.14); opacity:0.75;">DEVICE: GPU:0</span>
+                    <span style="font-family:'JetBrains Mono',monospace; font-size:10px; font-weight:700; padding:3px 8px; border-radius:5px; background:rgba(148,163,184,0.14); opacity:0.85;">{hw.short_badge}</span>
                 </div>
                 """),
                 unsafe_allow_html=True,
             )
 
-            # 1. Video Input Source
-            st.markdown(
-                '<div style="font-size:12px; font-weight:600; margin-bottom:4px;">Video Input Source</div>',
-                unsafe_allow_html=True,
-            )
-            uploaded_file = st.file_uploader(
-                "Upload Industrial Video MP4/AVI",
-                type=["mp4", "avi", "mov"],
-                help="MAX 500MB â€¢ H.264 / HEVC",
-                label_visibility="collapsed",
+            # 0. Camera Mode Switcher (Single vs Multi-Camera Grid)
+            def _on_mode_change() -> None:
+                StateManager.set_view_mode(st.session_state["cam_view_mode_sel"])
+
+            mode_options = ["Single Camera", "Multi-Camera Grid"]
+            if st.session_state.get("cam_view_mode_sel") != view_mode:
+                st.session_state["cam_view_mode_sel"] = view_mode
+            st.selectbox(
+                "Monitoring Mode",
+                options=mode_options,
+                key="cam_view_mode_sel",
+                on_change=_on_mode_change,
+                help="Monitor a single video/camera feed or run up to 4 simultaneous CCTV feeds in a grid.",
             )
 
-            # 2. Use Local Webcam Toggle Box
-            with st.container(border=True):
-                wc_left, wc_right = st.columns([3, 1], vertical_alignment="center")
-                with wc_left:
-                    st.markdown(
-                        _html_fragment("""
-                        <div style="display:flex; align-items:center; gap:9px;">
-                            <div style="width:28px; height:28px; border-radius:7px; border:1px solid rgba(148,163,184,0.28); display:flex; align-items:center; justify-content:center; flex-shrink:0;">
-                                <span class="material-symbols-rounded" style="font-size:16px; opacity:0.75;">camera</span>
+            if view_mode == "Single Camera":
+                # 1. Video Input Source
+                st.markdown(
+                    '<div style="font-size:12px; font-weight:600; margin-bottom:4px;">Video Input Source</div>',
+                    unsafe_allow_html=True,
+                )
+                uploaded_file = st.file_uploader(
+                    "Upload Industrial Video MP4/AVI",
+                    type=["mp4", "avi", "mov"],
+                    help="MAX 500MB • H.264 / HEVC",
+                    label_visibility="collapsed",
+                )
+
+                # 2. Use Local Webcam Toggle Box
+                with st.container(border=True):
+                    wc_left, wc_right = st.columns([3, 1], vertical_alignment="center")
+                    with wc_left:
+                        st.markdown(
+                            _html_fragment("""
+                            <div style="display:flex; align-items:center; gap:9px;">
+                                <div style="width:28px; height:28px; border-radius:7px; border:1px solid rgba(148,163,184,0.28); display:flex; align-items:center; justify-content:center; flex-shrink:0;">
+                                    <span class="material-symbols-rounded" style="font-size:16px; opacity:0.75;">camera</span>
+                                </div>
+                                <div>
+                                    <div style="font-size:12px; font-weight:600; line-height:1.2;">Use Local Webcam</div>
+                                    <div style="font-family:'JetBrains Mono',monospace; font-size:10px; opacity:0.6;">Low-Latency Threaded Capture</div>
+                                </div>
                             </div>
-                            <div>
-                                <div style="font-size:12px; font-weight:600; line-height:1.2;">Use Local Webcam</div>
-                                <div style="font-family:'JetBrains Mono',monospace; font-size:10px; opacity:0.6;">Hardware V4L2 (Source 0)</div>
-                            </div>
-                        </div>
-                        """),
-                        unsafe_allow_html=True,
+                            """),
+                            unsafe_allow_html=True,
+                        )
+                    with wc_right:
+                        use_webcam = st.toggle(
+                            "Webcam",
+                            value=False,
+                            label_visibility="collapsed",
+                        )
+
+                with st.expander("RTSP / IP Camera URL (Optional)", expanded=False):
+                    single_rtsp_url = st.text_input(
+                        "RTSP / HTTP Stream URL",
+                        placeholder="rtsp://user:pass@192.168.1.50:554/stream1",
+                        key="cam_single_rtsp_url",
+                        help="Takes priority over uploaded video / webcam when filled.",
                     )
-                with wc_right:
-                    use_webcam = st.toggle(
-                        "Webcam",
-                        value=False,
-                        label_visibility="collapsed",
-                    )
+            else:
+                # Multi-Camera Fleet Configurator (up to 4 cameras)
+                st.markdown(
+                    '<div style="font-size:12px; font-weight:600; margin-bottom:4px;">CCTV Camera Feeds (1–4 Simultaneous)</div>',
+                    unsafe_allow_html=True,
+                )
+                tabs = st.tabs([
+                    f"{'● ' if c.get('enabled', True) else '○ '}{c['id']}"
+                    for c in cameras_cfg
+                ])
+                for tab, cam in zip(tabs, cameras_cfg):
+                    cid = str(cam["id"])
+                    with tab:
+                        en = st.toggle(
+                            f"Enable {cid}",
+                            value=bool(cam.get("enabled", True)),
+                            key=f"cam_en_{cid}",
+                        )
+                        zone_val = st.text_input(
+                            "Zone / Location Name",
+                            value=str(cam.get("zone", cid)),
+                            key=f"cam_zone_{cid}",
+                        )
+                        src_type = st.selectbox(
+                            "Input Source",
+                            options=CAMERA_SOURCE_TYPES,
+                            index=CAMERA_SOURCE_TYPES.index(
+                                cam.get("source_type", "Upload Video")
+                                if cam.get("source_type") in CAMERA_SOURCE_TYPES
+                                else "Upload Video"
+                            ),
+                            key=f"cam_src_type_{cid}",
+                        )
+                        src_val = str(cam.get("source_value", ""))
+                        wc_idx = int(cam.get("webcam_index", 0))
+
+                        if src_type == "Upload Video":
+                            multi_uploads[cid] = st.file_uploader(
+                                f"Upload video for {cid}",
+                                type=["mp4", "avi", "mov"],
+                                key=f"cam_upload_{cid}",
+                                label_visibility="collapsed",
+                            )
+                        elif src_type == "Local File Path":
+                            src_val = st.text_input(
+                                "Local Video File Path",
+                                value=src_val,
+                                placeholder=r"H:\project\footage\Construction-Site-CCTV.html.mp4",
+                                key=f"cam_path_{cid}",
+                            )
+                        elif src_type == "RTSP / Network URL":
+                            src_val = st.text_input(
+                                "RTSP / HTTP Stream URL",
+                                value=src_val,
+                                placeholder="rtsp://user:pass@192.168.1.50:554/stream1",
+                                key=f"cam_rtsp_{cid}",
+                            )
+                        elif src_type == "Local Webcam":
+                            wc_idx = int(
+                                st.number_input(
+                                    "Webcam Device Index",
+                                    min_value=0,
+                                    max_value=8,
+                                    value=wc_idx,
+                                    step=1,
+                                    key=f"cam_wc_{cid}",
+                                )
+                            )
+
+                        changed = (
+                            en != bool(cam.get("enabled", True))
+                            or zone_val != str(cam.get("zone", cid))
+                            or src_type != str(cam.get("source_type", "Upload Video"))
+                            or src_val != str(cam.get("source_value", ""))
+                            or wc_idx != int(cam.get("webcam_index", 0))
+                        )
+                        if changed:
+                            StateManager.update_camera(
+                                cid,
+                                enabled=en,
+                                zone=zone_val,
+                                source_type=src_type,
+                                source_value=src_val,
+                                webcam_index=wc_idx,
+                            )
+                            if en != bool(cam.get("enabled", True)):
+                                st.rerun()
+
+                def _on_loop_toggle() -> None:
+                    StateManager.set_multi_loop_videos(st.session_state["cam_multi_loop"])
+
+                st.toggle(
+                    "Loop recorded videos while monitoring",
+                    value=StateManager.get_multi_loop_videos(),
+                    key="cam_multi_loop",
+                    on_change=_on_loop_toggle,
+                    help="Keeps shorter test CCTV clips running alongside longer feeds.",
+                )
 
             # 3. YOLO Confidence Threshold Slider Card
             current_conf = StateManager.get_confidence()
-            if "home_slider_conf" not in st.session_state:
+            if (
+                "home_slider_conf" not in st.session_state
+                or round(float(st.session_state["home_slider_conf"]), 2) != round(current_conf, 2)
+            ):
                 st.session_state["home_slider_conf"] = current_conf
 
             def _on_home_conf_change() -> None:
@@ -609,6 +884,7 @@ def render_home_view() -> None:
             max_score=0.40,
             high_threshold=thresholds.get("HIGH", 0.60),
             latency_ms=18.4,
+            hardware_label=hw.runtime_label,
         ),
         unsafe_allow_html=True,
     )
@@ -627,45 +903,305 @@ def render_home_view() -> None:
         st.toast("Monitoring stopped.", icon=":material/pause_circle:")
         return
 
-    if run_processing:
-        try:
-            model = load_yolo_model(st.session_state["model_path"])
-        except Exception as exc:
-            st.error(f"Failed to load YOLO model: {exc}", icon=":material/error:")
-            return
+    if not run_processing:
+        return
 
-        cap, temp_path = open_video_source(
-            use_webcam=use_webcam, uploaded_file=uploaded_file
+    configure_runtime(hw)
+    try:
+        model = load_yolo_model(st.session_state["model_path"])
+        warmup_model(model, device=hw.device, use_half=use_fp16, imgsz=imgsz)
+    except Exception as exc:
+        st.error(f"Failed to load YOLO model: {exc}", icon=":material/error:")
+        return
+
+    weights = StateManager.get_weights()
+    enabled_ppe = StateManager.get_enabled_classes()
+    active_classes = get_active_yolo_class_ids(enabled_ppe)  # compute once per run
+    refresh_every = max(1, UI_REFRESH_EVERY_N_FRAMES)
+    confirm_frames = StateManager.get_violation_confirm_frames()
+    min_person_h = StateManager.get_min_person_height_px()
+    filter_bg = StateManager.get_filter_unassociated_boxes()
+    deduplicator = IncidentDeduplicator(cooldown_seconds=StateManager.get_alert_cooldown_seconds())
+
+    # ---------------------------------------------------------
+    # MULTI-CAMERA BATCHED CCTV LOOP
+    # ---------------------------------------------------------
+    if view_mode == "Multi-Camera Grid":
+        stream_mgr = CameraStreamManager(loop_videos=StateManager.get_multi_loop_videos())
+        managed_cams = stream_mgr.open_cameras(
+            camera_configs=StateManager.get_cameras(),
+            uploaded_files=multi_uploads,
         )
 
-        if not cap.isOpened():
-            release_video_source(cap, temp_path)
+        # Show immediate OFFLINE status for any misconfigured/unreachable cameras
+        for cid, mcam in managed_cams.items():
+            if mcam.status != "ONLINE":
+                if cid in tile_header_placeholders:
+                    tile_header_placeholders[cid].markdown(
+                        _render_cam_tile_header_html(cid, mcam.zone, status="OFFLINE"),
+                        unsafe_allow_html=True,
+                    )
+                if cid in tile_video_placeholders:
+                    tile_video_placeholders[cid].markdown(
+                        _render_cam_tile_standby_html(
+                            cid,
+                            mcam.zone,
+                            mcam.source_type,
+                            note=mcam.error or "Camera offline",
+                            is_error=True,
+                        ),
+                        unsafe_allow_html=True,
+                    )
+
+        if not stream_mgr.online_ids():
+            stream_mgr.release_all()
+            release_runtime_memory(is_gpu=hw.is_gpu)
             st.error(
-                "Could not open video source. Please check file path or webcam connection.",
+                "No cameras could be opened. Configure at least one valid video, webcam, or RTSP stream.",
                 icon=":material/error:",
             )
             return
 
-        weights = StateManager.get_weights()
-        enabled_ppe = StateManager.get_enabled_classes()
-        active_classes = get_active_yolo_class_ids(enabled_ppe)  # compute once per run
-        refresh_every = max(1, UI_REFRESH_EVERY_N_FRAMES)
+        trackers_by_cam: Dict[str, SimpleCameraTracker] = {
+            cid: SimpleCameraTracker() for cid in stream_mgr.online_ids()
+        }
+        temporal_filters_by_cam: Dict[str, TemporalSafetyFilter] = {
+            cid: TemporalSafetyFilter(confirm_frames=confirm_frames)
+            for cid in stream_mgr.online_ids()
+        }
+        last_detections_by_cam: Dict[str, List[Dict[str, Any]]] = {}
+        last_decisions_by_cam: Dict[str, Dict[str, Any]] = {}
+        last_batch_ms = 0.0
         frame_idx = 0
         last_tick = time.perf_counter()
         live_fps = 0.0
+        # Keep per-tile display width compact so 2–4 tiles transfer quickly over WebSocket
+        tile_display_w = min(display_max_width, 640) if display_max_width > 0 else 640
 
         try:
-            while cap.isOpened():
-                success, frame = cap.read()
-                if not success:
-                    st.info("End of video stream reached.", icon=":material/info:")
+            while stream_mgr.online_ids():
+                frames_by_cam = stream_mgr.read_all()
+                if not frames_by_cam:
+                    st.info("All camera streams have ended.", icon=":material/info:")
                     break
 
                 frame_idx += 1
-                h, w = frame.shape[:2]
+                should_infer = (frame_idx == 1) or ((frame_idx - 1) % stride == 0)
 
+                if should_infer or not last_decisions_by_cam:
+                    _, raw_detections_by_cam, batch_ms = run_batch_inference(
+                        model=model,
+                        frames_by_cam=frames_by_cam,
+                        confidence_threshold=confidence_threshold,
+                        enabled_ppe=enabled_ppe,
+                        active_classes=active_classes,
+                        trackers_by_cam=trackers_by_cam,
+                        device=hw.device,
+                        use_half=use_fp16,
+                        imgsz=imgsz,
+                    )
+                    last_batch_ms = batch_ms
+                    per_cam_ms = batch_ms / max(len(frames_by_cam), 1)
+                    for cid, raw_dets in raw_detections_by_cam.items():
+                        dets = filter_false_positive_detections(
+                            raw_dets,
+                            min_person_height_px=min_person_h,
+                            drop_unassociated=filter_bg,
+                            suppress_redundant_head=filter_bg,
+                        )
+                        raw_dec = evaluate_frame_safety(
+                            detections=dets,
+                            weights=weights,
+                            enabled_ppe=enabled_ppe,
+                            thresholds=thresholds,
+                        )
+                        tfilt = temporal_filters_by_cam.setdefault(
+                            cid, TemporalSafetyFilter(confirm_frames=confirm_frames)
+                        )
+                        last_detections_by_cam[cid] = dets
+                        last_decisions_by_cam[cid] = tfilt.apply(raw_dec, thresholds=thresholds)
+                else:
+                    per_cam_ms = last_batch_ms / max(len(frames_by_cam), 1)
+
+                # Render each online camera tile with per-camera tracked boxes
+                for cid, frame in frames_by_cam.items():
+                    mcam = managed_cams[cid]
+                    dec = last_decisions_by_cam.get(cid)
+                    if dec is None:
+                        continue
+                    rgb = annotate_frame(
+                        None,
+                        dec,
+                        per_cam_ms,
+                        frame=frame,
+                        detections=last_detections_by_cam.get(cid, []),
+                        display_max_width=tile_display_w,
+                        camera_label=f"{cid} | {mcam.zone}",
+                    )
+                    if cid in tile_video_placeholders:
+                        tile_video_placeholders[cid].image(
+                            rgb,
+                            channels="RGB",
+                            width="stretch",
+                            output_format="JPEG",
+                        )
+
+                # Update any tiles that just dropped offline / ended
+                for cid, mcam in managed_cams.items():
+                    if cid not in frames_by_cam and mcam.status != "ONLINE":
+                        if cid in tile_header_placeholders:
+                            tile_header_placeholders[cid].markdown(
+                                _render_cam_tile_header_html(cid, mcam.zone, status=mcam.status),
+                                unsafe_allow_html=True,
+                            )
+
+                # End-to-end multi-camera wall FPS (full batch loop)
+                now_tick = time.perf_counter()
+                inst_fps = 1.0 / max(now_tick - last_tick, 1e-6)
+                last_tick = now_tick
+                live_fps = inst_fps if live_fps == 0.0 else 0.9 * live_fps + 0.1 * inst_fps
+
+                active_decisions = {
+                    cid: last_decisions_by_cam[cid]
+                    for cid in frames_by_cam
+                    if cid in last_decisions_by_cam
+                }
+                agg = aggregate_multi_camera_decisions(active_decisions, thresholds=thresholds)
+
+                if frame_idx % refresh_every == 1 or refresh_every == 1:
+                    n_online = len(frames_by_cam)
+                    feed_header_placeholder.markdown(
+                        _render_feed_header_html(
+                            fps=round(live_fps, 1),
+                            res=f"{n_online}× Batch ({live_fps * n_online:.0f} agg FPS)",
+                            title="Multi-Camera CCTV Wall & Batched Inference",
+                            badge_text=f"{n_online} LIVE",
+                        ),
+                        unsafe_allow_html=True,
+                    )
+                    for cid, dec in active_decisions.items():
+                        if cid in tile_header_placeholders:
+                            tile_header_placeholders[cid].markdown(
+                                _render_cam_tile_header_html(
+                                    cid,
+                                    managed_cams[cid].zone,
+                                    status="ONLINE",
+                                    alert_level=dec["alert_level"],
+                                    worker_count=dec["worker_count"],
+                                    violating_count=dec["violating_count"],
+                                ),
+                                unsafe_allow_html=True,
+                            )
+                    feed_footer_placeholder.markdown(
+                        _render_bbox_footer_html(
+                            ppe_counts=agg["ppe_counts"],
+                            enabled_ppe=enabled_ppe,
+                            violation_count=agg["violating_count"],
+                            engine_label=f"Batch {n_online}× • {engine_footer_label}",
+                        ),
+                        unsafe_allow_html=True,
+                    )
+                    kpi_placeholder.markdown(
+                        _render_kpi_grid_html(
+                            alert_level=agg["alert_level"],
+                            compliance_pct=agg["compliance_pct"],
+                            worker_count=agg["worker_count"],
+                            compliant_count=agg["compliant_count"],
+                            violating_count=agg["violating_count"],
+                            max_score=agg["max_severity_score"],
+                            high_threshold=thresholds.get("HIGH", 0.60),
+                            latency_ms=last_batch_ms,
+                            hardware_label=f"{hw.runtime_label} ({n_online} cams)",
+                        ),
+                        unsafe_allow_html=True,
+                    )
+
+                # Log confirmed incidents with per-worker cooldown deduplication
+                if should_infer and active_decisions:
+                    now_dt = datetime.now()
+                    now_str = now_dt.strftime("%H:%M:%S.%f")[:-3]
+                    date_str = now_dt.strftime("%Y-%m-%d")
+                    logged_any = False
+
+                    for cid, dec in active_decisions.items():
+                        reports = dec.get("worker_reports", [])
+                        if not reports:
+                            continue
+                        zone_label = f"{cid} · {managed_cams[cid].zone}"
+                        violators = [r for r in reports if r["violations"]]
+                        to_log = violators[:3] if violators else reports[:1]
+                        for rep in reversed(to_log):
+                            has_v = len(rep["violations"]) > 0
+                            status_txt = (
+                                ", ".join(rep["violations"])
+                                if has_v
+                                else "Compliant (Full PPE)"
+                            )
+                            if not deduplicator.should_log(cid, rep["worker_id"], status_txt):
+                                continue
+                            StateManager.add_incident_log(
+                                {
+                                    "timestamp": now_str,
+                                    "date": date_str,
+                                    "worker_id": f"{cid} #{rep['worker_id']}",
+                                    "zone": zone_label,
+                                    "status": status_txt,
+                                    "is_violation": has_v,
+                                    "confidence": rep.get("conf", 0.90),
+                                    "action": "Audio Hooter Triggered" if has_v else "Logged",
+                                }
+                            )
+                            logged_any = True
+
+                    if logged_any:
+                        incident_table_placeholder.markdown(
+                            _render_incident_table_html(StateManager.get_incident_logs()),
+                            unsafe_allow_html=True,
+                        )
+        finally:
+            stream_mgr.release_all()
+            release_runtime_memory(is_gpu=hw.is_gpu)
+        return
+
+    # ---------------------------------------------------------
+    # SINGLE-CAMERA REAL-TIME LOOP
+    # ---------------------------------------------------------
+    cap, temp_path = open_video_source(
+        use_webcam=use_webcam,
+        uploaded_file=uploaded_file,
+        rtsp_url=single_rtsp_url or None,
+    )
+
+    if not cap.isOpened():
+        release_video_source(cap, temp_path)
+        st.error(
+            "Could not open video source. Please check file path, RTSP URL, or webcam connection.",
+            icon=":material/error:",
+        )
+        return
+
+    frame_idx = 0
+    last_tick = time.perf_counter()
+    live_fps = 0.0
+    last_detections: List[Dict[str, Any]] = []
+    last_decision: Optional[Dict[str, Any]] = None
+    last_inference_ms = 0.0
+    single_temporal_filter = TemporalSafetyFilter(confirm_frames=confirm_frames)
+
+    try:
+        while cap.isOpened():
+            success, frame = cap.read()
+            if not success or frame is None:
+                st.info("End of video stream reached.", icon=":material/info:")
+                break
+
+            frame_idx += 1
+            h, w = frame.shape[:2]
+            should_infer = (frame_idx == 1) or ((frame_idx - 1) % stride == 0)
+
+            if should_infer or last_decision is None:
                 # Run YOLO Inference (tracking gives workers stable IDs across frames)
-                result, detections, inference_ms = run_inference(
+                result, raw_detections, inference_ms = run_inference(
                     model=model,
                     frame=frame,
                     confidence_threshold=confidence_threshold,
@@ -673,87 +1209,140 @@ def render_home_view() -> None:
                     active_classes=active_classes,
                     track=True,
                     reset_tracker=(frame_idx == 1),
+                    device=hw.device,
+                    use_half=use_fp16,
+                    imgsz=imgsz,
                 )
 
-                # Evaluate Frame via Decision Layer
-                decision = evaluate_frame_safety(
+                detections = filter_false_positive_detections(
+                    raw_detections,
+                    min_person_height_px=min_person_h,
+                    drop_unassociated=filter_bg,
+                    suppress_redundant_head=filter_bg,
+                )
+
+                # Evaluate Frame via Decision Layer + Temporal Confirmation
+                raw_decision = evaluate_frame_safety(
                     detections=detections,
                     weights=weights,
                     enabled_ppe=enabled_ppe,
                     thresholds=thresholds,
                 )
+                decision = single_temporal_filter.apply(raw_decision, thresholds=thresholds)
 
-                # End-to-end FPS (decode + inference + render), smoothed
-                now_tick = time.perf_counter()
-                inst_fps = 1.0 / max(now_tick - last_tick, 1e-6)
-                last_tick = now_tick
-                live_fps = inst_fps if live_fps == 0.0 else 0.9 * live_fps + 0.1 * inst_fps
-
-                # Update Annotated Video Frame (every frame)
-                annotated_frame_rgb = annotate_frame(result, decision, inference_ms)
-                video_placeholder.image(
-                    annotated_frame_rgb,
-                    channels="RGB",
-                    width="stretch",
-                    output_format="JPEG",
+                last_detections = detections
+                last_decision = decision
+                last_inference_ms = inference_ms
+                if filter_bg:
+                    annotated_frame_rgb = annotate_frame(
+                        None,
+                        decision,
+                        inference_ms,
+                        frame=frame,
+                        detections=detections,
+                        display_max_width=display_max_width,
+                    )
+                else:
+                    annotated_frame_rgb = annotate_frame(
+                        result,
+                        decision,
+                        inference_ms,
+                        display_max_width=display_max_width,
+                    )
+            else:
+                # Reuse cached detections on the fresh frame so video stays smooth
+                decision = last_decision
+                inference_ms = last_inference_ms
+                annotated_frame_rgb = annotate_frame(
+                    None,
+                    decision,
+                    inference_ms,
+                    frame=frame,
+                    detections=last_detections,
+                    display_max_width=display_max_width,
                 )
 
-                # Heavier HTML widgets are refreshed periodically, not every frame
-                if frame_idx % refresh_every == 1 or refresh_every == 1:
-                    feed_header_placeholder.markdown(
-                        _render_feed_header_html(fps=round(live_fps, 1), res=f"{w}Ã—{h}"),
-                        unsafe_allow_html=True,
-                    )
-                    feed_footer_placeholder.markdown(
-                        _render_bbox_footer_html(
-                            ppe_counts=decision.get("ppe_counts", {}),
-                            enabled_ppe=enabled_ppe,
-                            violation_count=decision.get("violating_count", 0),
-                        ),
-                        unsafe_allow_html=True,
-                    )
-                    kpi_placeholder.markdown(
-                        _render_kpi_grid_html(
-                            alert_level=decision["alert_level"],
-                            compliance_pct=decision["compliance_pct"],
-                            worker_count=decision["worker_count"],
-                            compliant_count=decision["compliant_count"],
-                            violating_count=decision["violating_count"],
-                            max_score=decision["max_severity_score"],
-                            high_threshold=thresholds.get("HIGH", 0.60),
-                            latency_ms=inference_ms,
-                        ),
-                        unsafe_allow_html=True,
-                    )
+            # End-to-end FPS (decode + inference + render), smoothed
+            now_tick = time.perf_counter()
+            inst_fps = 1.0 / max(now_tick - last_tick, 1e-6)
+            last_tick = now_tick
+            live_fps = inst_fps if live_fps == 0.0 else 0.9 * live_fps + 0.1 * inst_fps
 
-                # Log periodic worker status into Real-Time Hazard Incident Stream
-                if frame_idx % 12 == 1 and decision["worker_reports"]:
-                    now_str = datetime.now().strftime("%H:%M:%S.%f")[:-3]
-                    reports = decision["worker_reports"]
-                    violators = [r for r in reports if r["violations"]]
-                    # Log every violating worker (capped); otherwise one compliant sample
-                    to_log = violators[:3] if violators else reports[:1]
-                    # Insert in reverse so the first worker ends up on top
-                    for rep in reversed(to_log):
-                        has_v = len(rep["violations"]) > 0
-                        StateManager.add_incident_log(
-                            {
-                                "timestamp": now_str,
-                                "date": datetime.now().strftime("%Y-%m-%d"),
-                                "worker_id": f"#{rep['worker_id']}",
-                                "zone": "Live Feed",
-                                "status": ", ".join(rep["violations"])
-                                if has_v
-                                else "Compliant (Full PPE)",
-                                "is_violation": has_v,
-                                "confidence": rep.get("conf", 0.90),
-                                "action": "Audio Hooter Triggered" if has_v else "Logged",
-                            }
-                        )
+            # Update Annotated Video Frame (every frame)
+            video_placeholder.image(
+                annotated_frame_rgb,
+                channels="RGB",
+                width="stretch",
+                output_format="JPEG",
+            )
+
+            # Heavier HTML widgets are refreshed periodically, not every frame
+            if frame_idx % refresh_every == 1 or refresh_every == 1:
+                feed_header_placeholder.markdown(
+                    _render_feed_header_html(fps=round(live_fps, 1), res=f"{w}×{h}"),
+                    unsafe_allow_html=True,
+                )
+                feed_footer_placeholder.markdown(
+                    _render_bbox_footer_html(
+                        ppe_counts=decision.get("ppe_counts", {}),
+                        enabled_ppe=enabled_ppe,
+                        violation_count=decision.get("violating_count", 0),
+                        engine_label=engine_footer_label,
+                    ),
+                    unsafe_allow_html=True,
+                )
+                kpi_placeholder.markdown(
+                    _render_kpi_grid_html(
+                        alert_level=decision["alert_level"],
+                        compliance_pct=decision["compliance_pct"],
+                        worker_count=decision["worker_count"],
+                        compliant_count=decision["compliant_count"],
+                        violating_count=decision["violating_count"],
+                        max_score=decision["max_severity_score"],
+                        high_threshold=thresholds.get("HIGH", 0.60),
+                        latency_ms=inference_ms,
+                        hardware_label=hw.runtime_label,
+                    ),
+                    unsafe_allow_html=True,
+                )
+
+            # Log confirmed worker status with per-worker cooldown deduplication
+            if should_infer and decision["worker_reports"]:
+                now_dt = datetime.now()
+                now_str = now_dt.strftime("%H:%M:%S.%f")[:-3]
+                date_str = now_dt.strftime("%Y-%m-%d")
+                reports = decision["worker_reports"]
+                violators = [r for r in reports if r["violations"]]
+                to_log = violators[:3] if violators else reports[:1]
+                logged_any = False
+                for rep in reversed(to_log):
+                    has_v = len(rep["violations"]) > 0
+                    status_txt = (
+                        ", ".join(rep["violations"])
+                        if has_v
+                        else "Compliant (Full PPE)"
+                    )
+                    if not deduplicator.should_log("SINGLE", rep["worker_id"], status_txt):
+                        continue
+                    StateManager.add_incident_log(
+                        {
+                            "timestamp": now_str,
+                            "date": date_str,
+                            "worker_id": f"#{rep['worker_id']}",
+                            "zone": "Live Feed",
+                            "status": status_txt,
+                            "is_violation": has_v,
+                            "confidence": rep.get("conf", 0.90),
+                            "action": "Audio Hooter Triggered" if has_v else "Logged",
+                        }
+                    )
+                    logged_any = True
+                if logged_any:
                     incident_table_placeholder.markdown(
                         _render_incident_table_html(StateManager.get_incident_logs()),
                         unsafe_allow_html=True,
                     )
 
-        finally:
-            release_video_source(cap, temp_path)
+    finally:
+        release_video_source(cap, temp_path)
+        release_runtime_memory(is_gpu=hw.is_gpu)
