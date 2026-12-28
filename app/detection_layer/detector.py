@@ -470,10 +470,11 @@ def annotate_frame(
     detections: Optional[List[Dict[str, Any]]] = None,
     display_max_width: Optional[int] = None,
     camera_label: Optional[str] = None,
+    fall_result: Optional[Dict[str, Any]] = None,
 ) -> np.ndarray:
     """
-    Render bounding boxes and the Decision Layer telemetry banner onto the frame,
-    returning a display-sized RGB numpy array ready for Streamlit display.
+    Render bounding boxes, optional BiLSTM fall overlays, and the Decision Layer
+    telemetry banner onto the frame, returning a display-sized RGB numpy array.
 
     - Pass `result` (with `frame=None`) to use `result.plot()`.
     - Pass `result=None` with `frame` and `detections` for fast OpenCV overlays
@@ -490,6 +491,28 @@ def annotate_frame(
         annotated_frame = _draw_cached_boxes(frame, detections or [], violating_worker_ids=viol_ids)
     else:
         raise ValueError("Either `result` or `frame` must be provided to annotate_frame.")
+
+    # Draw bold red FALL DETECTED boxes in source coordinates before display resize
+    if fall_result and fall_result.get("enabled"):
+        for pf in fall_result.get("person_falls", []):
+            if not pf.get("is_fall"):
+                continue
+            x1, y1, x2, y2 = [int(v) for v in pf["bbox"]]
+            cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), _PERSON_HAZ_BGR, 3)
+            flabel = f"FALL DETECTED ({pf['fall_prob']:.0%} | Tilt {pf['spine_deg']:.0f} deg)"
+            (ftw, fth), _ = cv2.getTextSize(flabel, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+            fty = max(fth + 10, y1)
+            cv2.rectangle(annotated_frame, (x1, fty - fth - 10), (x1 + ftw + 12, fty), _PERSON_HAZ_BGR, -1)
+            cv2.putText(
+                annotated_frame,
+                flabel,
+                (x1 + 6, fty - 6),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                (255, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
 
     # Resize before drawing HUD banners so typography stays crisp and compact
     annotated_frame = _resize_for_display(annotated_frame, display_max_width)
@@ -513,6 +536,45 @@ def annotate_frame(
         2,
         cv2.LINE_AA,
     )
+
+    # Optional compact Fall Detection status strip below the primary banner
+    if fall_result and fall_result.get("enabled"):
+        f_status = fall_result.get("status", "BUFFERING")
+        if f_status == "FALL DETECTED":
+            f_txt = (
+                f"FALL DETECTED ({fall_result['max_fall_prob']:.0%} | "
+                f"Tilt {fall_result['max_spine_tilt_deg']:.0f} deg)"
+            )
+            f_bg = _PERSON_HAZ_BGR
+            f_fg = (255, 255, 255)
+        elif f_status == "NORMAL":
+            f_txt = f"FALL MONITOR: NORMAL ({1.0 - fall_result['max_fall_prob']:.0%})"
+            f_bg = (15, 23, 42)
+            f_fg = _PERSON_OK_BGR
+        else:
+            f_txt = (
+                f"FALL MONITOR: BUFFERING "
+                f"({fall_result.get('buffer_frames', 0)}/{fall_result.get('seq_length', 24)})"
+            )
+            f_bg = (15, 23, 42)
+            f_fg = (203, 213, 225)
+
+        f_scale = 0.45 if fw <= 680 else 0.52
+        f_top = 10 + banner_h + 6
+        f_h = 26 if fw <= 680 else 30
+        (fw_txt, _), _ = cv2.getTextSize(f_txt, cv2.FONT_HERSHEY_SIMPLEX, f_scale, 1)
+        cv2.rectangle(annotated_frame, (10, f_top), (22 + fw_txt + 8, f_top + f_h), f_bg, -1)
+        cv2.rectangle(annotated_frame, (10, f_top), (22 + fw_txt + 8, f_top + f_h), (148, 163, 184), 1)
+        cv2.putText(
+            annotated_frame,
+            f_txt,
+            (18, f_top + f_h - 8),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            f_scale,
+            f_fg,
+            2 if f_status == "FALL DETECTED" else 1,
+            cv2.LINE_AA,
+        )
 
     if camera_label:
         (cw, _), _ = cv2.getTextSize(camera_label, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)

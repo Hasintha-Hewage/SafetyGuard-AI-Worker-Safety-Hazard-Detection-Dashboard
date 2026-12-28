@@ -6,7 +6,14 @@ compliance percentages, and class counts using dynamic weights, enabled PPE clas
 
 import time
 from typing import Any, Dict, List, Optional, Tuple
-from app.config.defaults import ALERT_STYLES, DEFAULT_THRESHOLDS, PPE_REGISTRY, hex_to_bgr
+from app.config.defaults import (
+    ALERT_STYLES,
+    DEFAULT_FALL_WEIGHT,
+    DEFAULT_THRESHOLDS,
+    FALL_VIOLATION_LABEL,
+    PPE_REGISTRY,
+    hex_to_bgr,
+)
 
 
 def is_inside_person(person_box: List[float], item_box: List[float]) -> bool:
@@ -51,9 +58,12 @@ def evaluate_frame_safety(
     weights: Optional[Dict[str, float]] = None,
     enabled_ppe: Optional[Dict[str, bool]] = None,
     thresholds: Optional[Dict[str, float]] = None,
+    fall_result: Optional[Dict[str, Any]] = None,
+    fall_weight: float = DEFAULT_FALL_WEIGHT,
 ) -> Dict[str, Any]:
     """
-    Evaluate frame safety across all detected workers using extensible PPE rules.
+    Evaluate frame safety across all detected workers using extensible PPE rules
+    and optional BiLSTM fall detection results.
     """
     active_weights = {
         key: (weights.get(key, rule.default_weight) if weights else rule.default_weight)
@@ -153,12 +163,71 @@ def evaluate_frame_safety(
             {
                 # Stable tracker ID when available, else per-frame index
                 "worker_id": person.get("track_id") or idx + 1,
+                "bbox": p_box,
                 "conf": round(p_conf, 2),
                 "violations": violations,
                 "violation_penalties": violation_penalties,
                 "severity_score": worker_score,
             }
         )
+
+    # Merge confirmed BiLSTM fall alerts into worker reports & frame severity
+    fall_detected = bool(fall_result and fall_result.get("enabled") and fall_result.get("fall_detected"))
+    if fall_detected and fall_result is not None:
+        confirmed_falls = [pf for pf in fall_result.get("person_falls", []) if pf.get("is_fall")]
+        for pf in confirmed_falls:
+            f_prob = float(pf.get("fall_prob", fall_result.get("max_fall_prob", 0.90)))
+            f_penalty = round(max(f_prob * float(fall_weight), high), 3)
+            f_box = pf.get("bbox")
+
+            # Match to the overlapping PPE person box if detected; otherwise create a fall report
+            best_rep = None
+            best_iou = 0.0
+            if f_box and worker_reports:
+                for rep in worker_reports:
+                    rb = rep.get("bbox")
+                    if not rb:
+                        continue
+                    ix1 = max(f_box[0], rb[0])
+                    iy1 = max(f_box[1], rb[1])
+                    ix2 = min(f_box[2], rb[2])
+                    iy2 = min(f_box[3], rb[3])
+                    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                    if inter <= 0.0:
+                        continue
+                    a1 = max((f_box[2] - f_box[0]) * (f_box[3] - f_box[1]), 1e-6)
+                    a2 = max((rb[2] - rb[0]) * (rb[3] - rb[1]), 1e-6)
+                    iou = inter / (a1 + a2 - inter)
+                    if iou > best_iou:
+                        best_iou = iou
+                        best_rep = rep
+
+            if best_rep is not None and best_iou >= 0.15:
+                was_compliant = len(best_rep["violations"]) == 0
+                if FALL_VIOLATION_LABEL not in best_rep["violations"]:
+                    best_rep["violations"].insert(0, FALL_VIOLATION_LABEL)
+                    best_rep["violation_penalties"][FALL_VIOLATION_LABEL] = f_penalty
+                    best_rep["severity_score"] = round(
+                        min(1.0, best_rep["severity_score"] + f_penalty), 3
+                    )
+                    if was_compliant:
+                        compliant_count = max(0, compliant_count - 1)
+                        violating_count += 1
+            else:
+                worker_reports.append(
+                    {
+                        "worker_id": f"P{pf.get('pose_id', 1)}",
+                        "bbox": f_box,
+                        "conf": round(f_prob, 2),
+                        "violations": [FALL_VIOLATION_LABEL],
+                        "violation_penalties": {FALL_VIOLATION_LABEL: f_penalty},
+                        "severity_score": min(1.0, f_penalty),
+                    }
+                )
+                violating_count += 1
+
+            frame_max_score = max(frame_max_score, min(1.0, f_penalty))
+            total_violations.append(FALL_VIOLATION_LABEL)
 
     if frame_max_score >= high:
         level = "HIGH"
@@ -171,7 +240,7 @@ def evaluate_frame_safety(
     alert_level = ALERT_STYLES[level]["label"]
     color = hex_to_bgr(ALERT_STYLES[level]["hex"])  # BGR for OpenCV drawing
 
-    total_workers = len(persons)
+    total_workers = len(worker_reports)
     compliance_pct = (
         round((compliant_count / total_workers) * 100.0, 1)
         if total_workers > 0
@@ -184,11 +253,16 @@ def evaluate_frame_safety(
         "violating_count": violating_count,
         "compliance_pct": compliance_pct,
         "ppe_counts": ppe_counts,
-        "max_severity_score": frame_max_score,
+        "max_severity_score": round(frame_max_score, 3),
         "alert_level": alert_level,
         "alert_color": color,
         "violations_summary": list(set(total_violations)),
         "worker_reports": worker_reports,
+        "fall_detected": fall_detected,
+        "fall_prob": float(fall_result.get("max_fall_prob", 0.0)) if fall_result else 0.0,
+        "fall_status": str(fall_result.get("status", "OFF")) if fall_result else "OFF",
+        "fall_buffer": int(fall_result.get("buffer_frames", 0)) if fall_result else 0,
+        "fall_seq_length": int(fall_result.get("seq_length", 24)) if fall_result else 24,
     }
 
 
@@ -212,11 +286,16 @@ def aggregate_multi_camera_decisions(
     max_score = 0.0
     highest_risk_cam: Optional[str] = None
     violations_set = set()
+    fall_detected_any = False
+    fall_cameras = 0
 
     for cam_id, dec in decisions_by_cam.items():
         total_workers += int(dec.get("worker_count", 0))
         compliant_count += int(dec.get("compliant_count", 0))
         violating_count += int(dec.get("violating_count", 0))
+        if dec.get("fall_detected"):
+            fall_detected_any = True
+            fall_cameras += 1
         for key in PPE_REGISTRY:
             ppe_counts[key] += int(dec.get("ppe_counts", {}).get(key, 0))
         score = float(dec.get("max_severity_score", 0.0))
@@ -252,6 +331,8 @@ def aggregate_multi_camera_decisions(
         "alert_level": ALERT_STYLES[level]["label"],
         "alert_color": hex_to_bgr(ALERT_STYLES[level]["hex"]),
         "violations_summary": sorted(violations_set),
+        "fall_detected": fall_detected_any,
+        "fall_camera_count": fall_cameras,
     }
 
 
@@ -310,12 +391,13 @@ class TemporalSafetyFilter:
 
             confirmed_viols = [
                 v_label for v_label in rep.get("violations", [])
-                if worker_streaks.get(v_label, 0) >= self.confirm_frames
+                if v_label == FALL_VIOLATION_LABEL
+                or worker_streaks.get(v_label, 0) >= self.confirm_frames
             ]
 
             if confirmed_viols:
                 if penalties:
-                    score = sum(penalties.get(v, 0.0) for v in confirmed_viols)
+                    score = min(1.0, sum(penalties.get(v, 0.0) for v in confirmed_viols))
                 else:
                     # Fallback if penalties dict wasn't populated
                     ratio = len(confirmed_viols) / max(len(raw_viols), 1)

@@ -11,6 +11,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 # Model & Video Defaults
 DEFAULT_MODEL_PATH = str(PROJECT_ROOT / "models" / "best.pt")
+DEFAULT_FALL_MODEL_PATH = str(PROJECT_ROOT / "models" / "fall_bilstm_best.pth")
+DEFAULT_POSE_MODEL_PATH = str(PROJECT_ROOT / "models" / "yolo26s-pose.pt")
 DEFAULT_SAMPLE_VIDEOS = [
     str(PROJECT_ROOT / "Samples" / "Construction.mp4"),
     str(PROJECT_ROOT / "Construction.mp4"),
@@ -156,6 +158,14 @@ DEFAULT_VIOLATION_CONFIRM_FRAMES = 3
 DEFAULT_MIN_PERSON_HEIGHT_PX = 40
 DEFAULT_FILTER_UNASSOCIATED_BOXES = True
 DEFAULT_ALERT_COOLDOWN_SECONDS = 5.0
+
+# BiLSTM Fall Detection defaults (Enhanced Conv1D-BiLSTM + YOLO26s-Pose)
+DEFAULT_FALL_ENABLED = True
+DEFAULT_FALL_SEQ_LENGTH = 24
+DEFAULT_FALL_THRESHOLD = 0.70
+DEFAULT_FALL_WEIGHT = 0.90
+DEFAULT_FALL_CONFIRM_WINDOWS = 3
+FALL_VIOLATION_LABEL = "Worker Fall Detected"
 
 # Semantic alert colors (error = red, warning = amber, safe = green)
 ALERT_STYLES: Dict[str, Dict[str, str]] = {

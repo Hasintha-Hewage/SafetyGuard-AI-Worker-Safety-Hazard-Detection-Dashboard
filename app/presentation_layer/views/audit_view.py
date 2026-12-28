@@ -6,7 +6,7 @@ filtering, summary metrics, CSV export and clear-history controls.
 
 import pandas as pd
 import streamlit as st
-from app.config.defaults import COMPLIANT_COLOR, VIOLATION_COLOR
+from app.config.defaults import COMPLIANT_COLOR, FALL_VIOLATION_LABEL, VIOLATION_COLOR
 from app.config.state_manager import StateManager
 from app.presentation_layer.theme import render_section_header
 
@@ -76,7 +76,9 @@ def render_audit_view() -> None:
         f1, f2, f3, f4 = st.columns([1, 1, 1, 1.6])
         with f1:
             view = st.selectbox(
-                "Show", ["All events", "Violations only", "Compliant only"], key="audit_filter_view"
+                "Show",
+                ["All events", "Violations only", "Falls only", "Compliant only"],
+                key="audit_filter_view",
             )
         with f2:
             zones = sorted(df["Zone"].dropna().unique().tolist())
@@ -92,6 +94,10 @@ def render_audit_view() -> None:
     filtered = df
     if view == "Violations only":
         filtered = filtered[filtered["Violation"]]
+    elif view == "Falls only":
+        filtered = filtered[
+            filtered["Status"].astype(str).str.contains(FALL_VIOLATION_LABEL, case=False, regex=False)
+        ]
     elif view == "Compliant only":
         filtered = filtered[~filtered["Violation"]]
     if picked_zones:

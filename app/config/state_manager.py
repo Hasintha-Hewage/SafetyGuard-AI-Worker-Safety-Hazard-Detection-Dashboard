@@ -20,10 +20,16 @@ from app.config.defaults import (
     DEFAULT_CONFIDENCE,
     DEFAULT_DEVICE_PREFERENCE,
     DEFAULT_DISPLAY_MAX_WIDTH,
+    DEFAULT_FALL_CONFIRM_WINDOWS,
+    DEFAULT_FALL_ENABLED,
+    DEFAULT_FALL_MODEL_PATH,
+    DEFAULT_FALL_THRESHOLD,
+    DEFAULT_FALL_WEIGHT,
     DEFAULT_FILTER_UNASSOCIATED_BOXES,
     DEFAULT_INFERENCE_STRIDE,
     DEFAULT_MIN_PERSON_HEIGHT_PX,
     DEFAULT_MODEL_PATH,
+    DEFAULT_POSE_MODEL_PATH,
     DEFAULT_THEME_NAME,
     DEFAULT_THRESHOLDS,
     DEFAULT_USE_FP16,
@@ -105,6 +111,12 @@ class StateManager:
             st.session_state.setdefault("min_person_height_px", DEFAULT_MIN_PERSON_HEIGHT_PX)
             st.session_state.setdefault("filter_unassociated_boxes", DEFAULT_FILTER_UNASSOCIATED_BOXES)
             st.session_state.setdefault("alert_cooldown_seconds", DEFAULT_ALERT_COOLDOWN_SECONDS)
+            st.session_state.setdefault("fall_detection_enabled", DEFAULT_FALL_ENABLED)
+            st.session_state.setdefault("fall_model_path", DEFAULT_FALL_MODEL_PATH)
+            st.session_state.setdefault("pose_model_path", DEFAULT_POSE_MODEL_PATH)
+            st.session_state.setdefault("fall_threshold", DEFAULT_FALL_THRESHOLD)
+            st.session_state.setdefault("fall_weight", DEFAULT_FALL_WEIGHT)
+            st.session_state.setdefault("fall_confirm_windows", DEFAULT_FALL_CONFIRM_WINDOWS)
             return
 
         hw = detect_hardware(DEFAULT_DEVICE_PREFERENCE, DEFAULT_USE_FP16)
@@ -118,6 +130,12 @@ class StateManager:
         st.session_state["min_person_height_px"] = DEFAULT_MIN_PERSON_HEIGHT_PX
         st.session_state["filter_unassociated_boxes"] = DEFAULT_FILTER_UNASSOCIATED_BOXES
         st.session_state["alert_cooldown_seconds"] = DEFAULT_ALERT_COOLDOWN_SECONDS
+        st.session_state["fall_detection_enabled"] = DEFAULT_FALL_ENABLED
+        st.session_state["fall_model_path"] = DEFAULT_FALL_MODEL_PATH
+        st.session_state["pose_model_path"] = DEFAULT_POSE_MODEL_PATH
+        st.session_state["fall_threshold"] = DEFAULT_FALL_THRESHOLD
+        st.session_state["fall_weight"] = DEFAULT_FALL_WEIGHT
+        st.session_state["fall_confirm_windows"] = DEFAULT_FALL_CONFIRM_WINDOWS
 
         # Hardware-aware performance defaults (GPU -> 640/stride 1; CPU -> 512 or 416/stride 2)
         st.session_state["device_preference"] = DEFAULT_DEVICE_PREFERENCE
@@ -182,10 +200,16 @@ class StateManager:
         st.session_state["min_person_height_px"] = DEFAULT_MIN_PERSON_HEIGHT_PX
         st.session_state["filter_unassociated_boxes"] = DEFAULT_FILTER_UNASSOCIATED_BOXES
         st.session_state["alert_cooldown_seconds"] = DEFAULT_ALERT_COOLDOWN_SECONDS
+        st.session_state["fall_detection_enabled"] = DEFAULT_FALL_ENABLED
+        st.session_state["fall_model_path"] = DEFAULT_FALL_MODEL_PATH
+        st.session_state["pose_model_path"] = DEFAULT_POSE_MODEL_PATH
+        st.session_state["fall_threshold"] = DEFAULT_FALL_THRESHOLD
+        st.session_state["fall_weight"] = DEFAULT_FALL_WEIGHT
+        st.session_state["fall_confirm_windows"] = DEFAULT_FALL_CONFIRM_WINDOWS
 
         keys_to_remove = [
             k for k in st.session_state.keys()
-            if k.startswith(("slider_", "num_", "toggle_", "sel_", "txt_", "home_slider_", "perf_", "cam_", "logic_"))
+            if k.startswith(("slider_", "num_", "toggle_", "sel_", "txt_", "home_slider_", "perf_", "cam_", "logic_", "fall_"))
         ]
         for k in keys_to_remove:
             del st.session_state[k]
@@ -450,3 +474,46 @@ class StateManager:
     @staticmethod
     def set_alert_cooldown_seconds(seconds: float) -> None:
         st.session_state["alert_cooldown_seconds"] = max(0.0, min(60.0, round(float(seconds), 1)))
+
+    # ---------------------------------------------------------
+    # FALL DETECTION SETTINGS (BiLSTM + YOLO26s-Pose)
+    # ---------------------------------------------------------
+    @staticmethod
+    def is_fall_detection_enabled() -> bool:
+        return bool(st.session_state.get("fall_detection_enabled", DEFAULT_FALL_ENABLED))
+
+    @staticmethod
+    def set_fall_detection_enabled(enabled: bool) -> None:
+        st.session_state["fall_detection_enabled"] = bool(enabled)
+
+    @staticmethod
+    def get_fall_threshold() -> float:
+        return round(float(st.session_state.get("fall_threshold", DEFAULT_FALL_THRESHOLD)), 2)
+
+    @staticmethod
+    def set_fall_threshold(value: float) -> None:
+        st.session_state["fall_threshold"] = max(0.30, min(0.95, round(float(value), 2)))
+
+    @staticmethod
+    def get_fall_weight() -> float:
+        return round(float(st.session_state.get("fall_weight", DEFAULT_FALL_WEIGHT)), 2)
+
+    @staticmethod
+    def set_fall_weight(value: float) -> None:
+        st.session_state["fall_weight"] = max(0.0, min(1.0, round(float(value), 2)))
+
+    @staticmethod
+    def get_fall_confirm_windows() -> int:
+        return max(1, min(10, int(st.session_state.get("fall_confirm_windows", DEFAULT_FALL_CONFIRM_WINDOWS))))
+
+    @staticmethod
+    def set_fall_confirm_windows(windows: int) -> None:
+        st.session_state["fall_confirm_windows"] = max(1, min(10, int(windows)))
+
+    @staticmethod
+    def get_fall_model_path() -> str:
+        return str(st.session_state.get("fall_model_path", DEFAULT_FALL_MODEL_PATH))
+
+    @staticmethod
+    def get_pose_model_path() -> str:
+        return str(st.session_state.get("pose_model_path", DEFAULT_POSE_MODEL_PATH))

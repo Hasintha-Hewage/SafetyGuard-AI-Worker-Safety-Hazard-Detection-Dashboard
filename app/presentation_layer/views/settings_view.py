@@ -42,17 +42,18 @@ def render_settings_view() -> None:
             st.rerun()
 
     # ---------------------------------------------------------
-    # SECTION 1: DETECTION CLASSES TOGGLE BUTTONS
+    # SECTION 1: DETECTION CLASSES TOGGLE BUTTONS (PPE + FALL)
     # ---------------------------------------------------------
     with st.container(border=True):
         render_section_header(
             icon_name="verified_user",
-            title="1. PPE Detection Classes (Toggle On / Off)",
-            subtitle="Enable or disable specific PPE classes for both YOLOv8 detection and Decision Layer evaluation.",
+            title="1. PPE & Hazard Detection Classes (Toggle On / Off)",
+            subtitle="Enable or disable PPE classes (YOLOv8) and Worker Fall Detection (YOLO26s-Pose + BiLSTM). All items default to Active.",
         )
 
         enabled_classes = StateManager.get_enabled_classes()
-        cols = st.columns(len(PPE_REGISTRY))
+        fall_enabled = StateManager.is_fall_detection_enabled()
+        cols = st.columns(len(PPE_REGISTRY) + 1)
 
         for idx, (key, rule) in enumerate(PPE_REGISTRY.items()):
             with cols[idx]:
@@ -92,6 +93,43 @@ def render_settings_view() -> None:
                     if new_state != current_state:
                         StateManager.set_class_enabled(key, new_state)
                         st.rerun()
+
+        # 5th Toggle Card: Fall Detection (BiLSTM + YOLO26s-Pose), default ON
+        with cols[len(PPE_REGISTRY)]:
+            with st.container(border=True):
+                f_icon = "check_circle" if fall_enabled else "cancel"
+                f_text = "Active" if fall_enabled else "Disabled"
+                f_color = "#DC2626" if fall_enabled else "#64748B"
+                f_bg = (
+                    "rgba(220,38,38,0.12)"
+                    if fall_enabled
+                    else "rgba(148,163,184,0.14)"
+                )
+
+                st.markdown(
+                    _clean_html(f"""
+                    <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
+                        <div style="display:flex; align-items:center; gap:7px;">
+                            <span class="material-symbols-rounded" style="font-size:19px; color:#DC2626;">falling</span>
+                            <span style="font-weight:700; font-size:13px;">Fall Detection</span>
+                        </div>
+                        <span style="display:inline-flex; align-items:center; gap:3px; padding:2px 6px; border-radius:9999px; font-family:'JetBrains Mono',monospace; font-size:10px; font-weight:700; background:{f_bg}; color:{f_color};">
+                            <span class="material-symbols-rounded" style="font-size:12px;">{f_icon}</span> {f_text}
+                        </span>
+                    </div>
+                    """),
+                    unsafe_allow_html=True,
+                )
+
+                new_fall_state = st.toggle(
+                    "Enable Fall Detection",
+                    value=fall_enabled,
+                    key="toggle_fall_detection",
+                    help="Detects worker falls over 24-frame skeleton sequences (YOLO26s-Pose + Enhanced BiLSTM). Disabled skips Pose/BiLSTM completely.",
+                )
+                if new_fall_state != fall_enabled:
+                    StateManager.set_fall_detection_enabled(new_fall_state)
+                    st.rerun()
 
     # ---------------------------------------------------------
     # SECTION 2: CONFIDENCE SCORE (SLIDER + NUMBER FIELD)
@@ -141,6 +179,48 @@ def render_settings_view() -> None:
                 help_text=rule.description,
                 disabled=not is_enabled,
             )
+
+        fall_on = StateManager.is_fall_detection_enabled()
+        fall_suffix = "" if fall_on else " (Disabled)"
+        synced_slider_and_number(
+            label=f"Fall Detection Weight (Worker Fall Detected){fall_suffix}",
+            key_prefix="fall_weight",
+            current_value=StateManager.get_fall_weight(),
+            min_value=0.0,
+            max_value=1.0,
+            step=0.05,
+            on_update=StateManager.set_fall_weight,
+            help_text="Severity weight applied when a worker fall is confirmed (always escalates to HIGH ALERT).",
+            disabled=not fall_on,
+        )
+
+        if fall_on:
+            fc1, fc2 = st.columns(2)
+            with fc1:
+                synced_slider_and_number(
+                    label="Fall Detection Probability Threshold",
+                    key_prefix="fall_thresh",
+                    current_value=StateManager.get_fall_threshold(),
+                    min_value=0.40,
+                    max_value=0.95,
+                    step=0.05,
+                    on_update=StateManager.set_fall_threshold,
+                    help_text="BiLSTM fall probability required to flag a fall window (default 0.70).",
+                )
+            with fc2:
+                def _on_fall_windows() -> None:
+                    StateManager.set_fall_confirm_windows(st.session_state["fall_confirm_win"])
+
+                st.slider(
+                    "Fall Confirmation Windows",
+                    min_value=1,
+                    max_value=8,
+                    value=StateManager.get_fall_confirm_windows(),
+                    step=1,
+                    key="fall_confirm_win",
+                    on_change=_on_fall_windows,
+                    help="Consecutive 24-frame sequence windows above threshold required to trigger an emergency fall alert.",
+                )
 
         active_weight_sum = sum(
             weights.get(k, r.default_weight)

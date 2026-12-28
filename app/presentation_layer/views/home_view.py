@@ -18,6 +18,8 @@ import streamlit as st
 from app.config.defaults import (
     CAMERA_SOURCE_TYPES,
     COMPLIANT_COLOR,
+    DEFAULT_FALL_SEQ_LENGTH,
+    FALL_VIOLATION_LABEL,
     PPE_REGISTRY,
     UI_REFRESH_EVERY_N_FRAMES,
     VIOLATION_COLOR,
@@ -46,6 +48,14 @@ from app.detection_layer.detector import (
     run_batch_inference,
     run_inference,
     warmup_model,
+)
+from app.detection_layer.fall_detector import (
+    FallDetectionEngine,
+    load_fall_model,
+    load_pose_model,
+    run_batch_fall_detection,
+    run_fall_detection,
+    warmup_fall_pipeline,
 )
 
 
@@ -279,10 +289,15 @@ def _render_bbox_footer_html(
     enabled_ppe: Optional[Dict[str, bool]] = None,
     violation_count: int = 1,
     engine_label: str = "PyTorch Auto Engine",
+    fall_enabled: bool = False,
+    fall_status: str = "STANDBY",
+    fall_prob: float = 0.0,
+    fall_buffer: int = 0,
+    fall_seq_len: int = DEFAULT_FALL_SEQ_LENGTH,
 ) -> str:
     """
     Return HTML for the BBox Filter footer below the video viewport.
-    Dynamically renders pills for all enabled PPE classes in PPE_REGISTRY!
+    Dynamically renders pills for all enabled PPE classes in PPE_REGISTRY + Fall Monitor!
     """
     default_standby_counts = {"helmet": 3, "vest": 4, "gloves": 3, "mask": 2}
     counts = ppe_counts if ppe_counts is not None else default_standby_counts
@@ -302,11 +317,32 @@ def _render_bbox_footer_html(
             </span>
             """
 
+    fall_pill_html = ""
+    if fall_enabled:
+        if fall_status == "FALL DETECTED":
+            fc, fbg, fbd = VIOLATION_COLOR, _rgba(VIOLATION_COLOR, 0.18), _rgba(VIOLATION_COLOR, 0.45)
+            ftxt = f"FALL DETECTED ({fall_prob:.0%})"
+        elif fall_status == "NORMAL":
+            fc, fbg, fbd = COMPLIANT_COLOR, _rgba(COMPLIANT_COLOR, 0.12), _rgba(COMPLIANT_COLOR, 0.35)
+            ftxt = "Fall Monitor: OK"
+        elif fall_status == "BUFFERING":
+            fc, fbg, fbd = "#0284C7", "rgba(14,165,233,0.12)", "rgba(14,165,233,0.32)"
+            ftxt = f"Fall Buffer ({fall_buffer}/{fall_seq_len})"
+        else:
+            fc, fbg, fbd = "#0284C7", "rgba(14,165,233,0.12)", "rgba(14,165,233,0.32)"
+            ftxt = "Fall Monitor: Active"
+        fall_pill_html = f"""
+        <span style="display:inline-flex; align-items:center; gap:5px; padding:2px 8px; border-radius:5px; background:{fbg}; color:{fc}; border:1px solid {fbd}; font-family:'JetBrains Mono',monospace; font-size:11px; font-weight:600;">
+            <span style="width:6px; height:6px; border-radius:50%; background:{fc};"></span> {ftxt}
+        </span>
+        """
+
     return _html_fragment(f"""
     <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; padding-top:12px; margin-top:10px; border-top:1px solid rgba(148,163,184,0.22); font-size:12px;">
         <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
             <span style="opacity:0.65; font-weight:500;">BBox Filter:</span>
             {pills_html}
+            {fall_pill_html}
             <span style="display:inline-flex; align-items:center; gap:5px; padding:2px 8px; border-radius:5px; background:{_rgba(VIOLATION_COLOR, 0.14)}; color:{VIOLATION_COLOR}; border:1px solid {_rgba(VIOLATION_COLOR, 0.35)}; font-family:'JetBrains Mono',monospace; font-size:11px;">
                 <span style="width:6px; height:6px; border-radius:50%; background:{VIOLATION_COLOR};"></span> Violation ({violation_count})
             </span>
@@ -493,6 +529,10 @@ def render_home_view() -> None:
     view_mode = StateManager.get_view_mode()
     cameras_cfg = StateManager.get_cameras()
     enabled_cams = [c for c in cameras_cfg if c.get("enabled", True)]
+    fall_enabled = StateManager.is_fall_detection_enabled()
+    fall_weight = StateManager.get_fall_weight()
+    fall_threshold = StateManager.get_fall_threshold()
+    fall_confirm_windows = StateManager.get_fall_confirm_windows()
 
     # Placeholders populated by whichever view mode is active
     tile_header_placeholders: Dict[str, Any] = {}
@@ -571,6 +611,8 @@ def render_home_view() -> None:
                     enabled_ppe=enabled_map,
                     violation_count=1,
                     engine_label=engine_footer_label,
+                    fall_enabled=fall_enabled,
+                    fall_status="STANDBY",
                 ),
                 unsafe_allow_html=True,
             )
@@ -816,7 +858,7 @@ def render_home_view() -> None:
             weights_map = StateManager.get_weights()
             active_count = sum(
                 1 for k, r in PPE_REGISTRY.items() if enabled_map.get(k, r.default_enabled)
-            )
+            ) + (1 if fall_enabled else 0)
 
             dot_colors = {
                 "helmet": "#2563EB",
@@ -846,6 +888,18 @@ def render_home_view() -> None:
                     <span style="font-family:'JetBrains Mono',monospace; font-size:11px; opacity:0.75;">Weight: {w_val:.2f} ({p_label})</span>
                 </div>
                 """
+
+            fall_dot = VIOLATION_COLOR if fall_enabled else "#94A3B8"
+            fall_label = "Emergency" if fall_enabled else "Disabled"
+            profile_rows += f"""
+            <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:4px; padding:5px 0; font-size:12px; opacity:{'1.0' if fall_enabled else '0.45'};">
+                <span style="display:inline-flex; align-items:center; gap:7px; font-weight:500;">
+                    <span style="width:7px; height:7px; border-radius:50%; background:{fall_dot}; display:inline-block; flex-shrink:0;"></span>
+                    Fall Detection (BiLSTM)
+                </span>
+                <span style="font-family:'JetBrains Mono',monospace; font-size:11px; opacity:0.75;">Weight: {fall_weight:.2f} ({fall_label})</span>
+            </div>
+            """
 
             st.markdown(
                 _html_fragment(f"""
@@ -914,6 +968,28 @@ def render_home_view() -> None:
         st.error(f"Failed to load YOLO model: {exc}", icon=":material/error:")
         return
 
+    # Load Fall Detection models ONLY when the Fall Detection toggle is Active
+    pose_model = None
+    fall_model = None
+    fall_active = False
+    if fall_enabled:
+        try:
+            pose_model = load_pose_model(StateManager.get_pose_model_path())
+            fall_model = load_fall_model(StateManager.get_fall_model_path())
+            warmup_fall_pipeline(
+                pose_model,
+                fall_model,
+                device=hw.device,
+                use_half=use_fp16,
+                imgsz=imgsz,
+            )
+            fall_active = True
+        except Exception as exc:
+            st.warning(
+                f"Fall Detection weights unavailable ({exc}). Continuing with PPE detection only.",
+                icon=":material/warning:",
+            )
+
     weights = StateManager.get_weights()
     enabled_ppe = StateManager.get_enabled_classes()
     active_classes = get_active_yolo_class_ids(enabled_ppe)  # compute once per run
@@ -969,8 +1045,21 @@ def render_home_view() -> None:
             cid: TemporalSafetyFilter(confirm_frames=confirm_frames)
             for cid in stream_mgr.online_ids()
         }
+        fall_engines_by_cam: Dict[str, FallDetectionEngine] = (
+            {
+                cid: FallDetectionEngine(
+                    seq_length=DEFAULT_FALL_SEQ_LENGTH,
+                    fall_threshold=fall_threshold,
+                    confirm_windows=fall_confirm_windows,
+                )
+                for cid in stream_mgr.online_ids()
+            }
+            if fall_active
+            else {}
+        )
         last_detections_by_cam: Dict[str, List[Dict[str, Any]]] = {}
         last_decisions_by_cam: Dict[str, Dict[str, Any]] = {}
+        last_falls_by_cam: Dict[str, Optional[Dict[str, Any]]] = {}
         last_batch_ms = 0.0
         frame_idx = 0
         last_tick = time.perf_counter()
@@ -1000,8 +1089,21 @@ def render_home_view() -> None:
                         use_half=use_fp16,
                         imgsz=imgsz,
                     )
-                    last_batch_ms = batch_ms
-                    per_cam_ms = batch_ms / max(len(frames_by_cam), 1)
+                    fall_batch_ms = 0.0
+                    if fall_active and pose_model is not None and fall_model is not None:
+                        falls_map, fall_batch_ms = run_batch_fall_detection(
+                            pose_model=pose_model,
+                            fall_model=fall_model,
+                            frames_by_cam=frames_by_cam,
+                            engines_by_cam=fall_engines_by_cam,
+                            device=hw.device,
+                            use_half=use_fp16,
+                            imgsz=imgsz,
+                        )
+                        last_falls_by_cam.update(falls_map)
+
+                    last_batch_ms = round(batch_ms + fall_batch_ms, 2)
+                    per_cam_ms = last_batch_ms / max(len(frames_by_cam), 1)
                     for cid, raw_dets in raw_detections_by_cam.items():
                         dets = filter_false_positive_detections(
                             raw_dets,
@@ -1014,6 +1116,8 @@ def render_home_view() -> None:
                             weights=weights,
                             enabled_ppe=enabled_ppe,
                             thresholds=thresholds,
+                            fall_result=last_falls_by_cam.get(cid) if fall_active else None,
+                            fall_weight=fall_weight,
                         )
                         tfilt = temporal_filters_by_cam.setdefault(
                             cid, TemporalSafetyFilter(confirm_frames=confirm_frames)
@@ -1023,7 +1127,7 @@ def render_home_view() -> None:
                 else:
                     per_cam_ms = last_batch_ms / max(len(frames_by_cam), 1)
 
-                # Render each online camera tile with per-camera tracked boxes
+                # Render each online camera tile with per-camera tracked boxes & fall overlays
                 for cid, frame in frames_by_cam.items():
                     mcam = managed_cams[cid]
                     dec = last_decisions_by_cam.get(cid)
@@ -1037,6 +1141,7 @@ def render_home_view() -> None:
                         detections=last_detections_by_cam.get(cid, []),
                         display_max_width=tile_display_w,
                         camera_label=f"{cid} | {mcam.zone}",
+                        fall_result=last_falls_by_cam.get(cid) if fall_active else None,
                     )
                     if cid in tile_video_placeholders:
                         tile_video_placeholders[cid].image(
@@ -1092,12 +1197,35 @@ def render_home_view() -> None:
                                 ),
                                 unsafe_allow_html=True,
                             )
+                    agg_fall_prob = max(
+                        (
+                            float((last_falls_by_cam.get(cid) or {}).get("max_fall_prob", 0.0))
+                            for cid in frames_by_cam
+                        ),
+                        default=0.0,
+                    )
+                    agg_fall_buf = max(
+                        (
+                            int((last_falls_by_cam.get(cid) or {}).get("buffer_frames", 0))
+                            for cid in frames_by_cam
+                        ),
+                        default=0,
+                    )
+                    agg_fall_status = (
+                        "FALL DETECTED"
+                        if agg.get("fall_detected")
+                        else ("NORMAL" if agg_fall_buf >= DEFAULT_FALL_SEQ_LENGTH else "BUFFERING")
+                    )
                     feed_footer_placeholder.markdown(
                         _render_bbox_footer_html(
                             ppe_counts=agg["ppe_counts"],
                             enabled_ppe=enabled_ppe,
                             violation_count=agg["violating_count"],
                             engine_label=f"Batch {n_online}× • {engine_footer_label}",
+                            fall_enabled=fall_active,
+                            fall_status=agg_fall_status,
+                            fall_prob=agg_fall_prob,
+                            fall_buffer=agg_fall_buf,
                         ),
                         unsafe_allow_html=True,
                     )
@@ -1139,6 +1267,12 @@ def render_home_view() -> None:
                             )
                             if not deduplicator.should_log(cid, rep["worker_id"], status_txt):
                                 continue
+                            has_fall_v = FALL_VIOLATION_LABEL in rep["violations"]
+                            action_txt = (
+                                "Emergency Fall Alert Triggered"
+                                if has_fall_v
+                                else ("Audio Hooter Triggered" if has_v else "Logged")
+                            )
                             StateManager.add_incident_log(
                                 {
                                     "timestamp": now_str,
@@ -1148,7 +1282,7 @@ def render_home_view() -> None:
                                     "status": status_txt,
                                     "is_violation": has_v,
                                     "confidence": rep.get("conf", 0.90),
-                                    "action": "Audio Hooter Triggered" if has_v else "Logged",
+                                    "action": action_txt,
                                 }
                             )
                             logged_any = True
@@ -1185,8 +1319,18 @@ def render_home_view() -> None:
     live_fps = 0.0
     last_detections: List[Dict[str, Any]] = []
     last_decision: Optional[Dict[str, Any]] = None
+    last_fall_result: Optional[Dict[str, Any]] = None
     last_inference_ms = 0.0
     single_temporal_filter = TemporalSafetyFilter(confirm_frames=confirm_frames)
+    single_fall_engine = (
+        FallDetectionEngine(
+            seq_length=DEFAULT_FALL_SEQ_LENGTH,
+            fall_threshold=fall_threshold,
+            confirm_windows=fall_confirm_windows,
+        )
+        if fall_active
+        else None
+    )
 
     try:
         while cap.isOpened():
@@ -1201,7 +1345,7 @@ def render_home_view() -> None:
 
             if should_infer or last_decision is None:
                 # Run YOLO Inference (tracking gives workers stable IDs across frames)
-                result, raw_detections, inference_ms = run_inference(
+                result, raw_detections, ppe_ms = run_inference(
                     model=model,
                     frame=frame,
                     confidence_threshold=confidence_threshold,
@@ -1214,6 +1358,26 @@ def render_home_view() -> None:
                     imgsz=imgsz,
                 )
 
+                fall_res: Optional[Dict[str, Any]] = None
+                fall_ms = 0.0
+                if (
+                    fall_active
+                    and single_fall_engine is not None
+                    and pose_model is not None
+                    and fall_model is not None
+                ):
+                    fall_res = run_fall_detection(
+                        pose_model=pose_model,
+                        fall_model=fall_model,
+                        frame=frame,
+                        engine=single_fall_engine,
+                        device=hw.device,
+                        use_half=use_fp16,
+                        imgsz=imgsz,
+                    )
+                    fall_ms = float(fall_res.get("total_ms", 0.0))
+
+                inference_ms = round(ppe_ms + fall_ms, 2)
                 detections = filter_false_positive_detections(
                     raw_detections,
                     min_person_height_px=min_person_h,
@@ -1221,17 +1385,20 @@ def render_home_view() -> None:
                     suppress_redundant_head=filter_bg,
                 )
 
-                # Evaluate Frame via Decision Layer + Temporal Confirmation
+                # Evaluate Frame via Decision Layer + Temporal Confirmation + Fall Alerts
                 raw_decision = evaluate_frame_safety(
                     detections=detections,
                     weights=weights,
                     enabled_ppe=enabled_ppe,
                     thresholds=thresholds,
+                    fall_result=fall_res,
+                    fall_weight=fall_weight,
                 )
                 decision = single_temporal_filter.apply(raw_decision, thresholds=thresholds)
 
                 last_detections = detections
                 last_decision = decision
+                last_fall_result = fall_res
                 last_inference_ms = inference_ms
                 if filter_bg:
                     annotated_frame_rgb = annotate_frame(
@@ -1241,6 +1408,7 @@ def render_home_view() -> None:
                         frame=frame,
                         detections=detections,
                         display_max_width=display_max_width,
+                        fall_result=fall_res,
                     )
                 else:
                     annotated_frame_rgb = annotate_frame(
@@ -1248,6 +1416,7 @@ def render_home_view() -> None:
                         decision,
                         inference_ms,
                         display_max_width=display_max_width,
+                        fall_result=fall_res,
                     )
             else:
                 # Reuse cached detections on the fresh frame so video stays smooth
@@ -1260,6 +1429,7 @@ def render_home_view() -> None:
                     frame=frame,
                     detections=last_detections,
                     display_max_width=display_max_width,
+                    fall_result=last_fall_result,
                 )
 
             # End-to-end FPS (decode + inference + render), smoothed
@@ -1288,6 +1458,10 @@ def render_home_view() -> None:
                         enabled_ppe=enabled_ppe,
                         violation_count=decision.get("violating_count", 0),
                         engine_label=engine_footer_label,
+                        fall_enabled=fall_active,
+                        fall_status=decision.get("fall_status", "BUFFERING"),
+                        fall_prob=decision.get("fall_prob", 0.0),
+                        fall_buffer=decision.get("fall_buffer", 0),
                     ),
                     unsafe_allow_html=True,
                 )
@@ -1324,6 +1498,12 @@ def render_home_view() -> None:
                     )
                     if not deduplicator.should_log("SINGLE", rep["worker_id"], status_txt):
                         continue
+                    has_fall_v = FALL_VIOLATION_LABEL in rep["violations"]
+                    action_txt = (
+                        "Emergency Fall Alert Triggered"
+                        if has_fall_v
+                        else ("Audio Hooter Triggered" if has_v else "Logged")
+                    )
                     StateManager.add_incident_log(
                         {
                             "timestamp": now_str,
@@ -1333,7 +1513,7 @@ def render_home_view() -> None:
                             "status": status_txt,
                             "is_violation": has_v,
                             "confidence": rep.get("conf", 0.90),
-                            "action": "Audio Hooter Triggered" if has_v else "Logged",
+                            "action": action_txt,
                         }
                     )
                     logged_any = True
